@@ -4937,9 +4937,9 @@ def update_task_chart(task_id, rsi_visible, strategy_visible, impulse_visible, e
 
 # ----- Verification callbacks (unchanged) -----
 @app.callback(
-    Output("start-verify-btn", "disabled"),
-    Output("start-deep-verify-btn", "disabled"),
-    Output("stop-verify-btn", "disabled"),
+    Output("start-verify-btn", "disabled", allow_duplicate=True),
+    Output("start-deep-verify-btn", "disabled", allow_duplicate=True),
+    Output("stop-verify-btn", "disabled", allow_duplicate=True),
     Input("start-verify-btn", "n_clicks"),
     Input("start-deep-verify-btn", "n_clicks"),
     Input("stop-verify-btn", "n_clicks"),
@@ -4971,14 +4971,14 @@ def update_button_states(_):
     return True, True, False
 
 @app.callback(
-    Output("verify-log", "children"),
+    Output("verify-log", "children", allow_duplicate=True),
     Input("verify-interval", "n_intervals")
 )
 def update_verify_log(_):
     return vm.get_logs()
 
 @app.callback(
-    Output("download-report", "data"),
+    Output("download-report", "data", allow_duplicate=True),
     Input("generate-report-btn", "n_clicks"),
     prevent_initial_call=True
 )
@@ -4988,7 +4988,7 @@ def generate_report(_):
     return dcc.send_string(report_str, f"integrity_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
 
 @app.callback(
-    Output("duckdb-result", "children"),
+    Output("duckdb-result", "children", allow_duplicate=True),
     Input("run-duckdb-btn", "n_clicks"),
     prevent_initial_call=True
 )
@@ -5016,7 +5016,7 @@ def run_duckdb_query(_):
         return f"Error: {e}"
 
 @app.callback(
-    Output("chart-timeframe-dropdown", "options"),
+    Output("chart-timeframe-dropdown", "options", allow_duplicate=True),
     Input("chart-symbol-dropdown", "value")
 )
 def update_timeframe_options(selected_symbol):
@@ -5029,7 +5029,7 @@ def update_timeframe_options(selected_symbol):
     return [{"label": tf, "value": tf} for tf in timeframes]
 
 @app.callback(
-    Output("candlestick-chart", "figure"),
+    Output("candlestick-chart", "figure", allow_duplicate=True),
     Input("chart-symbol-dropdown", "value"),
     Input("chart-timeframe-dropdown", "value")
 )
@@ -5086,9 +5086,11 @@ def update_chart(symbol, timeframe):
     fig.update_yaxes(title_text="Volume", row=2, col=1)
     return fig
 
-@app.callback(Output("download-db", "data"),
-              Input("download-db-btn", "n_clicks"),
-              prevent_initial_call=True)
+@app.callback(
+    Output("download-db", "data", allow_duplicate=True),
+    Input("download-db-btn", "n_clicks"),
+    prevent_initial_call=True
+)
 def backup(_):
     zip_name = f"market_data_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
     shutil.make_archive(zip_name.replace('.zip', ''), 'zip', MARKET_DATA_DIR)
@@ -5773,7 +5775,7 @@ def rerun_impulse_on_all(n_clicks, range_mult, vol_mult, body_ratio, wick_ratio,
 
 # ----- Database Maintenance Callbacks -----
 @app.callback(
-    Output("clean-symbol", "options"),
+    Output("clean-symbol", "options", allow_duplicate=True),
     Input("main-tabs", "value")
 )
 def update_clean_symbols(tab):
@@ -5784,7 +5786,7 @@ def update_clean_symbols(tab):
     return [{"label": s, "value": s} for s in symbols]
 
 @app.callback(
-    Output("clean-timeframe", "options"),
+    Output("clean-timeframe", "options", allow_duplicate=True),
     Input("clean-symbol", "value")
 )
 def update_clean_timeframes(symbol):
@@ -5795,7 +5797,7 @@ def update_clean_timeframes(symbol):
     return [{"label": tf, "value": tf} for tf in timeframes]
 
 @app.callback(
-    Output("delete-status", "children"),
+    Output("delete-status", "children", allow_duplicate=True),
     Input("delete-selected-btn", "n_clicks"),
     State("clean-symbol", "value"),
     State("clean-timeframe", "value"),
@@ -5817,7 +5819,7 @@ def delete_selected_data(n_clicks, symbol, timeframe):
         return f"❌ Error deleting: {str(e)}"
 
 @app.callback(
-    Output("delete-all-btn", "disabled"),
+    Output("delete-all-btn", "disabled", allow_duplicate=True),
     Input("confirm-delete-all", "value")
 )
 def enable_delete_all(confirm):
@@ -5931,7 +5933,7 @@ def monitor_stop(n_clicks):
 
 # ----- Re-download ALL Existing Data Callback -----
 @app.callback(
-    Output("redownload-all-status", "children"),
+    Output("redownload-all-status", "children", allow_duplicate=True),
     Input("redownload-all-btn", "n_clicks"),
     prevent_initial_call=True
 )

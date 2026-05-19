@@ -484,7 +484,8 @@ def create_data_analysis_tab():
 def register_database_callbacks(app):
     """Register all database-related callbacks with the Dash app."""
     
-    # Verification control callback
+    # Combined verification control and state update callback
+    # Handles both button clicks and periodic state polling
     @app.callback(
         Output("start-verify-btn", "disabled"),
         Output("start-deep-verify-btn", "disabled"),
@@ -492,10 +493,19 @@ def register_database_callbacks(app):
         Input("start-verify-btn", "n_clicks"),
         Input("start-deep-verify-btn", "n_clicks"),
         Input("stop-verify-btn", "n_clicks"),
+        Input("verify-interval", "n_intervals"),
         prevent_initial_call=True
     )
-    def control_verification(start_clicks, deep_clicks, stop_clicks):
+    def control_and_update_verification(start_clicks, deep_clicks, stop_clicks, interval):
+        """Handle verification button clicks and periodic state updates.
+        
+        Uses callback_context to distinguish between:
+        - Button click events (trigger action)
+        - Interval polling (update UI state only)
+        """
         triggered = ctx.triggered_id
+        
+        # Handle button clicks (action triggers)
         if triggered == "start-verify-btn" and not vm.running:
             vm.start_verification(deep=False)
             return True, True, False
@@ -504,21 +514,17 @@ def register_database_callbacks(app):
             return True, True, False
         elif triggered == "stop-verify-btn" and vm.running:
             vm.stop_verification()
-            return no_update, no_update, no_update
-        return no_update, no_update, no_update
-
-    # Update button states based on verification status
-    @app.callback(
-        Output("start-verify-btn", "disabled", allow_duplicate=True),
-        Output("start-deep-verify-btn", "disabled", allow_duplicate=True),
-        Output("stop-verify-btn", "disabled", allow_duplicate=True),
-        Input("verify-interval", "n_intervals"),
-        prevent_initial_call=True
-    )
-    def update_button_states(_):
-        if not vm.running:
+            # Return updated states after stop
             return False, False, True
-        return True, True, False
+        
+        # Handle interval polling (state refresh only)
+        if triggered == "verify-interval":
+            if not vm.running:
+                return False, False, True
+            return True, True, False
+            
+        # Default: no updates
+        return no_update, no_update, no_update
 
     # Update verification log
     @app.callback(
@@ -716,34 +722,40 @@ def register_database_callbacks(app):
     def enable_delete_all(confirm):
         return "confirm" not in confirm
 
-    # Delete all data
+    # Combined delete status callback (handles both Delete All and Redownload Full)
     @app.callback(
-        Output("delete-status", "children", allow_duplicate=True),
+        Output("delete-status", "children"),
         Input("delete-all-btn", "n_clicks"),
-        prevent_initial_call=True
-    )
-    def delete_all_data(n_clicks):
-        if n_clicks is None:
-            return ""
-        try:
-            shutil.rmtree(MARKET_DATA_DIR)
-            os.makedirs(MARKET_DATA_DIR, exist_ok=True)
-            return "✅ All market data deleted. You can now re‑run tasks to download fresh data."
-        except Exception as e:
-            return f"❌ Error deleting all data: {str(e)}"
-
-    # Redownload full history
-    @app.callback(
-        Output("delete-status", "children", allow_duplicate=True),
         Input("redownload-full-btn", "n_clicks"),
         State("clean-symbol", "value"),
         State("clean-timeframe", "value"),
         prevent_initial_call=True
     )
-    def redownload_full_history(n_clicks, symbol, timeframe):
-        # This callback needs access to DownloadTask and tm from main app
-        # It will be handled by a wrapper in the main app
-        return "⚠️ This function requires task manager access. Please use the Tasks tab."
+    def handle_delete_and_redownload(delete_clicks, redownload_clicks, symbol, timeframe):
+        """Handle both delete all data and redownload full history actions.
+        
+        Uses callback_context to distinguish which button was clicked.
+        """
+        triggered = ctx.triggered_id
+        
+        if triggered == "delete-all-btn":
+            if delete_clicks is None:
+                return ""
+            try:
+                shutil.rmtree(MARKET_DATA_DIR)
+                os.makedirs(MARKET_DATA_DIR, exist_ok=True)
+                return "✅ All market data deleted. You can now re‑run tasks to download fresh data."
+            except Exception as e:
+                return f"❌ Error deleting all data: {str(e)}"
+        
+        elif triggered == "redownload-full-btn":
+            if redownload_clicks is None:
+                return ""
+            # This function requires task manager access from main app
+            # Currently handled as a placeholder - actual implementation in main app
+            return "⚠️ This function requires task manager access. Please use the Tasks tab."
+        
+        return ""
 
     # Redownload all existing data
     @app.callback(
