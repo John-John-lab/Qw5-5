@@ -16,6 +16,92 @@ from plotly.subplots import make_subplots
 from flask import send_file, request, jsonify
 import pyarrow.parquet as pq
 from strategies import detect_strategies
+from database import (
+    get_database_info, 
+    symbol_timeframe_path, 
+    VerificationManager, 
+    vm,
+    create_data_analysis_tab,
+    register_database_callbacks,
+    MARKET_DATA_DIR,
+    INTERVAL_MS,
+    DUCKDB_AVAILABLE
+)
+
+# =============================================================================
+# UI HELPER FUNCTIONS - Pure presentation logic (no calculations)
+# These functions format data for display only
+# =============================================================================
+
+def fmt_time_ui(ts):
+    """
+    ⚡ ULTRA-FAST timestamp formatting - NO pandas calls
+    Pure UI function: formats timestamps for table display
+    """
+    if ts is None: return "-"
+    try:
+        if isinstance(ts, (float, np.floating)) and pd.isna(ts): return "-"
+        if isinstance(ts, (datetime, pd.Timestamp)):
+            return ts.strftime("%Y-%m-%d %H:%M")
+        if isinstance(ts, str):
+            # ⚡ FAST PATH: Handle ISO-8601 strings directly (85x faster than pandas)
+            ts_clean = ts.strip()
+            if ts_clean.endswith('Z'):
+                ts_clean = ts_clean[:-1]
+            if 'T' in ts_clean:
+                # ISO format: 2024-01-15T10:30:45.123
+                if '.' in ts_clean:
+                    dt = datetime.strptime(ts_clean.split('.')[0], "%Y-%m-%dT%H:%M:%S")
+                else:
+                    dt = datetime.strptime(ts_clean, "%Y-%m-%dT%H:%M:%S")
+                return dt.strftime("%Y-%m-%d %H:%M")
+            # Try numeric string
+            try:
+                ts_num = float(ts_clean)
+                return datetime.fromtimestamp(ts_num / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+            except ValueError:
+                pass
+        # Numeric timestamp (milliseconds)
+        if isinstance(ts, (int, float)):
+            return datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return "-"
+    # Fallback to pandas (slow path - should rarely happen)
+    try:
+        return pd.to_datetime(ts).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return "-"
+
+def fmt_dd_ui(val):
+    """
+    Format drawdown/adverse value as percentage
+    Pure UI function: formats numeric values for table display
+    """
+    if val is None: return "-"
+    if isinstance(val, (float, np.floating)) and pd.isna(val): return "-"
+    try:
+        return f"{float(val):.2f}%"
+    except Exception:
+        return "-"
+
+def get_adverse_range_ui(pct):
+    """
+    Categorize percentage into ranges for statistics display
+    Pure UI function: returns range category string
+    """
+    if pct is None or (isinstance(pct, float) and pd.isna(pct)):
+        return None
+    if 0 <= pct < 0.5: return "0-0.5%"
+    elif 0.5 <= pct < 1: return "0.5-1%"
+    elif 1 <= pct < 2: return "1-2%"
+    elif 2 <= pct < 3: return "2-3%"
+    elif 3 <= pct < 4: return "3-4%"
+    elif 4 <= pct < 5: return "4-5%"
+    elif 5 <= pct < 10: return "5-10%"
+    elif 10 <= pct < 20: return "10-20%"
+    elif 20 <= pct < 30: return "20-30%"
+    elif pct >= 30: return ">30%"
+    return None
 
 # 🔧 CRITICAL: Global aliases for thread-safe numpy/bisect access in background threads
 np_local_global = None
@@ -204,17 +290,10 @@ def _parse_timestamp(val):
 # END JSON PERSISTENCE LAYER
 # =============================================================================
 
-# ---------- DuckDB (optional) ----------
-try:
-    import duckdb
-    DUCKDB_AVAILABLE = True
-except ImportError:
-    DUCKDB_AVAILABLE = False
-    print("DuckDB not installed. The DuckDB query button will not work. Install with: pip install duckdb")
+# DuckDB availability is now imported from database module
+# See: from database import DUCKDB_AVAILABLE
 
 # ---------- Configuration ----------
-MARKET_DATA_DIR = "./market_data"
-os.makedirs(MARKET_DATA_DIR, exist_ok=True)
 LOGS_DIR = "./task_logs"
 os.makedirs(LOGS_DIR, exist_ok=True)
 BYBIT_BASE_URL = "https://api.bybit.com"
@@ -227,11 +306,7 @@ TIMEFRAMES = {
     "4 hours": "240", "1 day": "D", "1 week": "W"
 }
 # Millisecond durations for each interval (used for gap detection and range calculations)
-INTERVAL_MS = {
-    "1": 60000, "3": 180000, "5": 300000, "10": 600000, "15": 900000,
-    "30": 1800000, "60": 3600000, "120": 7200000, "240": 14400000,
-    "D": 86400000, "W": 604800000
-}
+# INTERVAL_MS is now imported from database module
 PRICE_CONTINUITY_TOLERANCE = 0.10
 # Pagination constant for task summary table
 PAGE_SIZE = 300
@@ -353,9 +428,8 @@ def clear_parquet_cache():
     _load_parquet_cached.cache_clear()
 
 # ---------- Database Helpers ----------
-def symbol_timeframe_path(symbol, timeframe):
-    """Return the folder path for a given symbol and timeframe."""
-    return os.path.join(MARKET_DATA_DIR, symbol.replace("/", "_"), timeframe)
+# symbol_timeframe_path is now imported from database module
+# get_database_info is now imported from database module
 
 def write_parquet_batch(symbol, timeframe, df, overwrite=False, task=None):
     """
@@ -395,49 +469,7 @@ def read_existing_range(symbol, timeframe):
     max_ts = int(df["timestamp"].astype(int).max())
     return min_ts, max_ts
 
-def get_database_info():
-    """
-    Walk the market_data folder and collect metadata about each Parquet file.
-    Safely skips corrupted files and prints their paths for manual cleanup.
-    """
-    details, total_size, symbols = [], 0, set()
-    corrupted_files = []
-    for root, _, files in os.walk(MARKET_DATA_DIR):
-        for f in files:
-            if f == "data.parquet":
-                fp = os.path.join(root, f)
-                rel = os.path.relpath(root, MARKET_DATA_DIR).split(os.sep)
-                if len(rel) == 2:
-                    sym, tf = rel
-                    symbols.add(sym)
-                try:
-                    total_size += os.path.getsize(fp)
-                    df = pd.read_parquet(fp)
-                    if not df.empty:
-                        start = df["timestamp"].min()
-                        end = df["timestamp"].max()
-                        details.append({
-                            "symbol": sym,
-                            "timeframe": tf,
-                            "start": pd.to_datetime(start, unit='ms'),
-                            "end": pd.to_datetime(end, unit='ms'),
-                            "candles": len(df),
-                            "size": os.path.getsize(fp)
-                        })
-                except Exception as e:
-                    corrupted_files.append(fp)
-                    print(f"⚠️ Skipping corrupted file: {fp} ({e})")
-                    
-    if corrupted_files:
-        print("\n" + "="*60)
-        print("⚠️ CORRUPTED PARQUET FILES DETECTED ⚠️")
-        print("These files will cause crashes. Delete them and re-download:")
-        for f in corrupted_files:
-            folder = os.path.dirname(f)
-            print(f"  🗑️ rm -rf '{folder}'")
-        print("="*60 + "\n")
-        
-    return {"size": total_size, "symbols": len(symbols), "details": details}
+
 
 # ---------- Real Bybit API with Exponential Backoff ----------
 def fetch_symbols():
@@ -2214,258 +2246,10 @@ tm = TaskManager()
 recalc_bg = {"running": False, "count": 0, "total": 0, "stop_flag": False, "trigger_val": 0}
 recalc_poller_enabled = False  # 🔧 Flag to control poller state
 
-# ---------- Verification Manager (Enhanced) ----------
-class VerificationManager:
-    """
-    Runs background threads to scan all Parquet files and report issues.
-    Two modes: basic (gaps, duplicates) and deep (adds alignment, OHLCV, data types, statistical outliers).
-    Also can generate a Merkle‑style integrity report.
-    """
-    def __init__(self):
-        self.thread = None
-        self.stop_event = threading.Event()
-        self.log_queue = queue.Queue()
-        self.running = False
-        self.all_logs = []
-        self.log_lock = threading.Lock()
+# VerificationManager and vm instance are now imported from database module
+# See: from database import VerificationManager, vm
 
-    def add_log(self, message):
-        with self.log_lock:
-            self.all_logs.append(message)
-            self.log_queue.put(message + "\n")
 
-    def start_verification(self, deep=False):
-        if self.running:
-            self.add_log("Verification already running.")
-            return
-        self.stop_event.clear()
-        self.running = True
-        with self.log_lock:
-            self.all_logs = []
-        if deep:
-            self.thread = threading.Thread(target=self._run_deep_verification, daemon=True)
-            self.add_log("▶️ Deep verification started – checking all files with advanced statistics.")
-        else:
-            self.thread = threading.Thread(target=self._run_verification, daemon=True)
-            self.add_log("▶️ Basic verification started.")
-        self.thread.start()
-        print("Verification thread started.")
-
-    def stop_verification(self):
-        self.stop_event.set()
-        self.add_log("⏹️ Stop signal sent. Waiting for thread to finish...")
-
-    def generate_integrity_report(self):
-        report = {}
-        all_hashes = []
-        for root, dirs, files in os.walk(MARKET_DATA_DIR):
-            for file in files:
-                if file == "data.parquet":
-                    full_path = os.path.join(root, file)
-                    rel_path = os.path.relpath(full_path, MARKET_DATA_DIR)
-                    sha = hashlib.sha256()
-                    with open(full_path, "rb") as f:
-                        for chunk in iter(lambda: f.read(65536), b""):
-                            sha.update(chunk)
-                    file_hash = sha.hexdigest()
-                    report[rel_path] = file_hash
-                    all_hashes.append(file_hash)
-        all_hashes.sort()
-        combined = "".join(all_hashes).encode()
-        root_hash = hashlib.sha256(combined).hexdigest()
-        report["_root"] = root_hash
-        return report
-
-    def _run_verification(self):
-        try:
-            self.add_log("Verification started.")
-            total_files = 0
-            for root, dirs, files in os.walk(MARKET_DATA_DIR):
-                for file in files:
-                    if file == "data.parquet":
-                        total_files += 1
-            self.add_log(f"Found {total_files} Parquet files to check.\n")
-            processed = 0
-            for root, dirs, files in os.walk(MARKET_DATA_DIR):
-                if self.stop_event.is_set():
-                    self.add_log("Verification stopped by user.")
-                    return
-                for file in files:
-                    if file == "data.parquet":
-                        processed += 1
-                        full_path = os.path.join(root, file)
-                        rel_path = os.path.relpath(full_path, MARKET_DATA_DIR)
-                        parts = rel_path.split(os.sep)
-                        if len(parts) != 3:
-                            self.add_log(f"  Skipping unexpected path: {rel_path}")
-                            continue
-                        symbol, timeframe, _ = parts
-                        self.add_log(f"\n[{processed}/{total_files}] Checking {symbol} ({timeframe})...")
-                        try:
-                            df = pd.read_parquet(full_path)
-                            count = len(df)
-                            if count == 0:
-                                self.add_log("  File empty.")
-                                continue
-                            min_ts = df["timestamp"].min()
-                            max_ts = df["timestamp"].max()
-                            self.add_log(f"  Candles: {count}")
-                            self.add_log(f"  Range: {pd.to_datetime(min_ts, unit='ms')} to {pd.to_datetime(max_ts, unit='ms')}")
-                            dups = df["timestamp"].duplicated().sum()
-                            if dups:
-                                self.add_log(f"  ⚠ Duplicates: {dups}")
-                            else:
-                                self.add_log(f"  ✓ No duplicates")
-                            interval_ms = INTERVAL_MS.get(timeframe, 60000)
-                            if len(df) > 1:
-                                diffs = df["timestamp"].diff().iloc[1:].astype('int64')
-                                threshold_ns = interval_ms * 1_000_000 * 1.5
-                                gaps = diffs[diffs > threshold_ns]
-                                if not gaps.empty:
-                                    self.add_log(f"  ⚠ Gaps: {len(gaps)} detected")
-                                    for i, gap in enumerate(gaps.head(5)):
-                                        self.add_log(f"    Gap {i+1}: {gap/1e6:.1f} ms ({gap/60000:.1f} minutes)")
-                                    if len(gaps) > 5:
-                                        self.add_log(f"    ... and {len(gaps)-5} more")
-                                else:
-                                    self.add_log(f"  ✓ No significant gaps")
-                            if not df["timestamp"].is_monotonic_increasing:
-                                self.add_log(f"  ⚠ Timestamps not sorted!")
-                            self.add_log(f"  ✓ OK")
-                        except Exception as e:
-                            self.add_log(f"  ✗ ERROR: {str(e)}")
-            self.add_log("\nVerification completed.")
-        except Exception as e:
-            self.add_log(f"Verification thread error: {str(e)}")
-        finally:
-            self.running = False
-            print("Verification thread finished.")
-
-    def _run_deep_verification(self):
-        try:
-            self.add_log("Deep verification started.")
-            total_files = 0
-            for root, dirs, files in os.walk(MARKET_DATA_DIR):
-                for file in files:
-                    if file == "data.parquet":
-                        total_files += 1
-            self.add_log(f"Found {total_files} Parquet files to check.\n")
-            processed = 0
-            for root, dirs, files in os.walk(MARKET_DATA_DIR):
-                if self.stop_event.is_set():
-                    self.add_log("Deep verification stopped by user.")
-                    return
-                for file in files:
-                    if file == "data.parquet":
-                        processed += 1
-                        full_path = os.path.join(root, file)
-                        rel_path = os.path.relpath(full_path, MARKET_DATA_DIR)
-                        parts = rel_path.split(os.sep)
-                        if len(parts) != 3:
-                            self.add_log(f"  Skipping unexpected path: {rel_path}")
-                            continue
-                        symbol, timeframe, _ = parts
-                        self.add_log(f"\n[{processed}/{total_files}] DEEP CHECK: {symbol} ({timeframe})...")
-                        try:
-                            try:
-                                meta = pq.read_metadata(full_path)
-                                self.add_log(f"  Parquet: {meta.num_rows} rows, {meta.num_columns} cols")
-                            except Exception as e:
-                                self.add_log(f"  ✗ Parquet metadata error: {e}")
-                            df = pd.read_parquet(full_path)
-                            count = len(df)
-                            if count == 0:
-                                self.add_log("  File empty.")
-                                continue
-                            min_ts = df["timestamp"].min()
-                            max_ts = df["timestamp"].max()
-                            self.add_log(f"  Candles: {count}")
-                            self.add_log(f"  Range: {pd.to_datetime(min_ts, unit='ms')} to {pd.to_datetime(max_ts, unit='ms')}")
-                            dups = df["timestamp"].duplicated().sum()
-                            if dups:
-                                self.add_log(f"  ⚠ Duplicates: {dups}")
-                            else:
-                                self.add_log(f"  ✓ No duplicates")
-                            interval_ms = INTERVAL_MS.get(timeframe, 60000)
-                            if len(df) > 1:
-                                diffs = df["timestamp"].diff().iloc[1:].astype('int64')
-                                threshold_ns = interval_ms * 1_000_000 * 1.5
-                                gaps = diffs[diffs > threshold_ns]
-                                if not gaps.empty:
-                                    self.add_log(f"  ⚠ Gaps: {len(gaps)} detected")
-                                    for i, gap in enumerate(gaps.head(5)):
-                                        self.add_log(f"    Gap {i+1}: {gap/1e6:.1f} ms ({gap/60000:.1f} minutes)")
-                                    if len(gaps) > 5:
-                                        self.add_log(f"    ... and {len(gaps)-5} more")
-                                else:
-                                    self.add_log(f"  ✓ No significant gaps")
-                            aligned = df["timestamp"] % interval_ms == 0
-                            if not aligned.all():
-                                bad_count = (~aligned).sum()
-                                self.add_log(f"  ⚠ {bad_count} timestamps not aligned to {interval_ms}ms interval!")
-                            else:
-                                self.add_log(f"  ✓ All timestamps aligned")
-                            invalid = df[
-                                (df['high'] < df['low']) |
-                                (df['high'] < df['open']) |
-                                (df['high'] < df['close']) |
-                                (df['low'] > df['open']) |
-                                (df['low'] > df['close']) |
-                                (df['volume'] < 0)
-                            ]
-                            if not invalid.empty:
-                                self.add_log(f"  ⚠ {len(invalid)} candles with OHLCV inconsistency!")
-                                for idx, row in invalid.head(3).iterrows():
-                                    self.add_log(f"    {row['timestamp']}: H={row['high']:.2f}, L={row['low']:.2f}, O={row['open']:.2f}, C={row['close']:.2f}")
-                            else:
-                                self.add_log(f"  ✓ OHLCV consistent")
-                            expected_types = {'float64', 'int64'}
-                            type_issues = False
-                            for col in ['open', 'high', 'low', 'close', 'volume']:
-                                if col in df.columns and df[col].dtype not in expected_types:
-                                    self.add_log(f"  ⚠ Column '{col}' has unexpected type {df[col].dtype}")
-                                    type_issues = True
-                            if not type_issues:
-                                self.add_log(f"  ✓ Data types OK")
-                            nan_cols = df.columns[df.isna().any()].tolist()
-                            if nan_cols:
-                                self.add_log(f"  ⚠ NaN values found in columns: {nan_cols}")
-                            else:
-                                self.add_log(f"  ✓ No NaN values")
-                            zero_vol = (df['volume'] == 0).sum()
-                            if zero_vol > 0:
-                                self.add_log(f"  ℹ {zero_vol} candles have zero volume")
-                            returns = df['close'].pct_change().fillna(0)
-                            mean_ret = returns.mean()
-                            std_ret = returns.std()
-                            outliers = returns[abs(returns - mean_ret) > 5 * std_ret]
-                            if len(outliers) > 0:
-                                self.add_log(f"  ⚠ {len(outliers)} candles with extreme price movements (potential errors)")
-                            if len(df) > 20:
-                                vol_mean = df['volume'].rolling(20).mean()
-                                vol_std = df['volume'].rolling(20).std()
-                                volume_spikes = df[(df['volume'] > vol_mean + 3 * vol_std) & (vol_std > 0)]
-                                if len(volume_spikes) > 0:
-                                    self.add_log(f"  ℹ {len(volume_spikes)} volume spikes detected")
-                                zero_streaks = (df['volume'] == 0).astype(int).groupby(df['volume'].ne(0).cumsum()).sum()
-                                long_streaks = zero_streaks[zero_streaks > 10]
-                                if not long_streaks.empty:
-                                    self.add_log(f"  ⚠ {len(long_streaks)} periods of extended zero volume (>10 candles)")
-                            self.add_log(f"  ✓ Deep check passed")
-                        except Exception as e:
-                            self.add_log(f"  ✗ ERROR: {str(e)}")
-            self.add_log("\nDeep verification completed.")
-        except Exception as e:
-            self.add_log(f"Deep verification thread error: {str(e)}")
-        finally:
-            self.running = False
-            print("Deep verification thread finished.")
-
-    def get_logs(self):
-        with self.log_lock:
-            return "\n".join(self.all_logs)
-
-vm = VerificationManager()
 
 ## ---------- Background Optimizer Manager (Low-Spec Safe) ----------
 class OptimizerManager:
@@ -3247,103 +3031,8 @@ def render_tab(tab):
             html.Div(id="summary-stats-container", style={"max-height": "400px", "overflow-y": "auto", "border": "1px solid #aaa", "padding": "10px"}),
         ])
     else:
-        # Data Analysis tab (unchanged)
-        info = get_database_info()
-        total_candles = sum(d["candles"] for d in info["details"])
-        total_size_mb = info["size"] / 1e6
-        total_symbols = info["symbols"]
-        rows = []
-        for d in info["details"]:
-            rows.append(html.Tr([
-                html.Td(d["symbol"]),
-                html.Td(d["timeframe"]),
-                html.Td(d["start"].strftime("%Y-%m-%d %H:%M")),
-                html.Td(d["end"].strftime("%Y-%m-%d %H:%M")),
-                html.Td(f"{d['candles']:,}"),
-                html.Td(f"{d['size']/1e6:.2f} MB")
-            ]))
-        table = html.Table([
-            html.Thead(html.Tr([html.Th("Symbol"), html.Th("TF"), html.Th("Start"), html.Th("End"), html.Th("Candles"), html.Th("Size")])),
-            html.Tbody(rows)
-        ], style={"width": "100%", "border": "1px solid black", "borderCollapse": "collapse"})
-        if info["details"]:
-            df = pd.DataFrame(info["details"])
-            df_grouped = df.groupby("symbol")["candles"].sum().reset_index()
-            fig = px.bar(df_grouped, x="symbol", y="candles", title="Total Candles per Symbol")
-        else:
-            fig = px.bar(title="No data downloaded yet")
-        return html.Div([
-            html.H3("Data Statistics"),
-            html.P(f"Total symbols: {total_symbols}"),
-            html.P(f"Total candles: {total_candles:,}"),
-            html.P(f"Total database size: {total_size_mb:.2f} MB"),
-            html.Button("Download Backup", id="download-db-btn"),
-            dcc.Download(id="download-db"),
-            html.H4("Detailed Table"),
-            table,
-            html.H4("Candles per Symbol"),
-            dcc.Graph(figure=fig),
-            html.Hr(),
-            html.H4("Database Structure"),
-            dcc.Markdown("""
-- **Root folder**: `market_data/`
-- **Symbol folders**: e.g., `BTCUSDT/`, `ETHUSDT/` (slashes in symbol names replaced with `_`)
-- **Timeframe subfolders**: e.g., `1/`, `5/`, `60/`, `D/`, `W/` (matching Bybit interval codes)
-- **Data files**: each timeframe folder contains a single `data.parquet` file
-- **Schema**:
-  - `timestamp` (int64): Unix timestamp in milliseconds (UTC)
-  - `open`, `high`, `low`, `close` (float64): OHLC prices
-  - `volume` (float64): trading volume
-- **Compression**: ZSTD (via PyArrow)
-"""),
-            html.Hr(),
-            html.H4("Database Verification"),
-            html.Div([
-                html.Button("Start Basic Verification", id="start-verify-btn", n_clicks=0),
-                html.Button("Start Deep Verification", id="start-deep-verify-btn", n_clicks=0),
-                html.Button("Stop Verification", id="stop-verify-btn", n_clicks=0),
-                html.Br(),
-                html.Button("Generate Integrity Report", id="generate-report-btn", n_clicks=0),
-                dcc.Download(id="download-report"),
-                html.Pre(id="verify-log", style={"height": "300px", "overflow-y": "scroll", "border": "1px solid #ccc", "padding": "5px", "marginTop": "10px"}),
-                html.Br(),
-                html.Button("Run DuckDB Query (Unified View)", id="run-duckdb-btn", n_clicks=0),
-                html.Pre(id="duckdb-result", style={"height": "200px", "overflow-y": "scroll", "border": "1px solid #ccc", "padding": "5px", "marginTop": "10px"}),
-                html.Br(),
-                html.H4("TradingView‑Style Chart"),
-                html.Div([
-                    dcc.Dropdown(
-                        id="chart-symbol-dropdown",
-                        placeholder="Select Symbol",
-                        options=[{"label": s, "value": s} for s in sorted(set(d["symbol"] for d in info["details"]))] if info["details"] else [],
-                        value=None
-                    ),
-                    dcc.Dropdown(
-                        id="chart-timeframe-dropdown",
-                        placeholder="Select Timeframe",
-                        options=[],
-                        value=None
-                    ),
-                    dcc.Graph(id="candlestick-chart", style={"height": "600px"}),
-                    html.Hr(),
-                    html.H4("Database Maintenance", style={"marginTop": "20px"}),
-                    html.Div([
-                        html.Label("Symbol:"),
-                        dcc.Dropdown(id="clean-symbol", placeholder="Select symbol", style={"width": "200px", "display": "inline-block", "marginRight": "10px"}),
-                        html.Label("Timeframe:", style={"marginLeft": "10px"}),
-                        dcc.Dropdown(id="clean-timeframe", placeholder="Select timeframe", style={"width": "150px", "display": "inline-block", "marginRight": "10px"}),
-                        html.Button("🗑️ Delete selected data", id="delete-selected-btn", style={"margin": "5px", "backgroundColor": "#ffcccc"}),
-                        html.Button("🔄 Re-download full history", id="redownload-full-btn", style={"margin": "5px", "backgroundColor": "#ccffcc"}),
-                        html.Br(),
-                        dcc.Checklist(id="confirm-delete-all", options=[{"label": "I understand, delete ALL market data (cannot undo)", "value": "confirm"}], value=[]),
-                        html.Button("⚠️ Delete ALL market data", id="delete-all-btn", style={"margin": "5px", "backgroundColor": "#ff9999"}, disabled=True),
-                        html.Div(id="delete-status", style={"marginTop": "10px", "color": "red", "fontWeight": "bold"}),
-                        html.Button("🔄 Re-download ALL Existing Data", id="redownload-all-btn", style={"margin": "5px", "backgroundColor": "#ccffcc"}),
-                        html.Div(id="redownload-all-status", style={"marginTop": "10px", "color": "blue", "fontSize": "13px"}),
-                    ]),
-                ])
-            ])
-        ])
+        # Data Analysis tab - now imported from database module
+        return create_data_analysis_tab()
 
 # ----- Callbacks for signal file handling -----
 @app.callback(
@@ -3859,7 +3548,7 @@ def update_summary_stats_only(version, lock_state):
         return f"{stat_count} / {total} ({(stat_count/total)*100:.1f}%)"
 
     # ----- Max Adverse Distribution Stats -----
-    def get_adverse_range(pct):
+    def get_adverse_range_ui(pct):
         if pct is None or (isinstance(pct, float) and pd.isna(pct)):
             return None
         if 0 <= pct < 0.5: return "0-0.5%"
@@ -3878,7 +3567,7 @@ def update_summary_stats_only(version, lock_state):
     for t in tasks:
         adv = getattr(t, 'max_adverse_move_pct', None)
         if t.reached_level and adv is not None and not (isinstance(adv, float) and pd.isna(adv)):
-            range_key = get_adverse_range(adv)
+            range_key = get_adverse_range_ui(adv)
             if range_key:
                 adverse_counts[range_key] = adverse_counts.get(range_key, 0) + 1
 
@@ -3902,7 +3591,7 @@ def update_summary_stats_only(version, lock_state):
     for t in tasks:
         exp = getattr(t, 'max_expected_move_pct', None)
         if t.reached_level and exp is not None and not (isinstance(exp, float) and pd.isna(exp)):
-            range_key = get_adverse_range(exp)
+            range_key = get_adverse_range_ui(exp)
             if range_key:
                 exp_counts[range_key] = exp_counts.get(range_key, 0) + 1
             if exp >= 0.5:
@@ -3920,13 +3609,13 @@ def update_summary_stats_only(version, lock_state):
     for t in tasks:
         adv_s = getattr(t, 'max_adverse_sgnl_pct', None)
         if adv_s is not None and not (isinstance(adv_s, float) and pd.isna(adv_s)):
-            r = get_adverse_range(adv_s)
+            r = get_adverse_range_ui(adv_s)
             if r: adv_sgnl_counts[r] = adv_sgnl_counts.get(r, 0) + 1
             if adv_s >= 0.5: adv_sgnl_05 += 1
             if adv_s >= 4.0: adv_sgnl_4 += 1
         exp_s = getattr(t, 'max_expected_sgnl_pct', None)
         if exp_s is not None and not (isinstance(exp_s, float) and pd.isna(exp_s)):
-            r = get_adverse_range(exp_s)
+            r = get_adverse_range_ui(exp_s)
             if r: exp_sgnl_counts[r] = exp_sgnl_counts.get(r, 0) + 1
             if exp_s >= 0.5: exp_sgnl_05 += 1
             if exp_s >= 4.0: exp_sgnl_4 += 1
@@ -3943,7 +3632,7 @@ def update_summary_stats_only(version, lock_state):
         dp = getattr(t, 'price_change_pct', None)
         if dp is not None and not (isinstance(dp, float) and pd.isna(dp)):
             val = abs(dp)
-            r = get_adverse_range(val)
+            r = get_adverse_range_ui(val)
             if r:
                 delta_counts[r] += 1
             if val >= 0.5: delta_05_plus_total += 1
@@ -4010,6 +3699,433 @@ _cached_golden_version = None
     Input("recalc-lock-store", "data"),
     Input("analysis-complete-trigger", "data")  # 🔧 NEW: Trigger UI refresh after recalculation completes
 )
+# ============================================================================
+# UI RENDERING FUNCTIONS (Pure Presentation Layer)
+# These functions take processed data and return Dash layout components only.
+# They do NOT perform calculations, filtering, or business logic decisions.
+# ============================================================================
+
+def render_task_table_row(t):
+    """
+    Render a single task object as an HTML table row.
+    Input: DownloadTask object with all fields populated
+    Output: html.Tr component with formatted cells
+    """
+    # Format display values using extracted UI helpers
+    direction_display = t.signal_direction if t.signal_direction else "-"
+    signal_time_display = fmt_time_ui(t.signal_time) if t.signal_time else "-"
+    first_event_display = fmt_time_ui(t.first_event_time)
+    pin_display = "Yes" if t.first_event_is_pin else "No" if t.first_event_time else "-"
+    price_change_display = f"{t.price_change_pct:.2f}%" if t.price_change_pct is not None else "-"
+    reached_display = "Yes" if t.reached_level else "No"
+    reversed_display = "Yes" if t.reversed_direction else "No"
+    hit_1_display = "Yes" if t.hit_1 else "No"
+    hit_1_5_display = "Yes" if t.hit_1_5 else "No"
+    hit_2_display = "Yes" if t.hit_2 else "No"
+    
+    strategy_display = t.strategy_log_summary if t.strategy_log_summary else '-'
+    strategy_conf = t.strategy_confidence if t.strategy_confidence else 0
+    confidence_display = f"{strategy_conf:.1f}%" if strategy_conf else "-"
+    
+    # Count impulses
+    impulse_count = sum(1 for sig in t.strategy_signals if sig.get('type') == 'impulse')
+    impulse_display = str(impulse_count)
+    
+    # Format log display based on hide_logs setting
+    if t.hide_logs:
+        log_display = html.Span("Logs are hidden", style={"color": "#888", "fontStyle": "italic", "fontSize": "12px"})
+    else:
+        log_text = "\n".join(t.log) if t.log else "No logs yet..."
+        log_display = html.Div(
+            log_text,
+            style={
+                "width": "100%", 
+                "maxHeight": "100px", 
+                "minHeight": "50px",
+                "fontFamily": "monospace", 
+                "fontSize": "11px", 
+                "overflowY": "auto",
+                "whiteSpace": "pre-wrap",
+                "wordWrap": "break-word",
+                "padding": "4px",
+                "border": "1px solid #ddd",
+                "borderRadius": "3px",
+                "backgroundColor": "#fafafa"
+            }
+        )
+        
+    # Build action buttons
+    task_id_str = str(t.task_id)
+    is_completed = t.status == "completed"
+    btn_disabled = "not-allowed" if not is_completed else "pointer"
+    btn_opacity = "0.6" if not is_completed else "1"
+    
+    stop_btn = html.Div("Stop", id=f"btn-stop-{task_id_str}",
+        **{"data-action": "stop", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#ffcccc", 
+               "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"},
+        className="interactive-button")
+    
+    pause_label = "Resume" if t.paused else "Pause"
+    pause_bg = "#fff3cd" if t.paused else "#d1ecf1"
+    pause_btn = html.Div(pause_label, id=f"btn-pause-{task_id_str}",
+        **{"data-action": "pause", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "4px 8px", "backgroundColor": pause_bg, 
+               "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"},
+        className="interactive-button")
+    
+    chart_btn = html.Div("Chart", id=f"btn-chart-{task_id_str}",
+        **{"data-action": "chart", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
+               "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
+               "fontSize": "11px", "opacity": btn_opacity},
+        className="interactive-button")
+    
+    details_btn = html.Div("Details", id=f"btn-details-{task_id_str}",
+        **{"data-action": "details", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
+               "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
+               "fontSize": "11px", "opacity": btn_opacity},
+        className="interactive-button")
+    
+    impulse_has_data = is_completed and impulse_count > 0
+    impulse_btn = html.Div("Impulse", id=f"btn-impulse-{task_id_str}",
+        **{"data-action": "impulse", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if impulse_has_data else "#e9ecef", 
+               "borderRadius": "3px", "cursor": "pointer" if impulse_has_data else "not-allowed", 
+               "display": "inline-block", "fontSize": "11px", 
+               "opacity": "1" if impulse_has_data else "0.6"},
+        className="interactive-button")
+    
+    rerun_strat_btn = html.Div("Re‑run Strategy", id=f"btn-rerun-strat-{task_id_str}",
+        **{"data-action": "rerun-strat", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "3px 6px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
+               "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
+               "fontSize": "9px", "opacity": btn_opacity},
+        className="interactive-button")
+    
+    rerun_impulse_btn = html.Div("Re‑run Impulse", id=f"btn-rerun-impulse-{task_id_str}",
+        **{"data-action": "rerun-impulse", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "3px 6px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
+               "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
+               "fontSize": "9px", "opacity": btn_opacity},
+        className="interactive-button")
+    
+    # TV Button
+    symbol = t.symbols[0] if t.symbols else ""
+    tv_url = f"https://www.tradingview.com/chart/?symbol=BYBIT:{symbol}&interval={t.timeframe}"
+    tv_btn = html.A(
+        html.Div("TV", style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#e7f3ff", 
+                              "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"}),
+        href=tv_url, target="_blank", title="Open TradingView Chart"
+    )
+
+    button_cell = html.Div([stop_btn, pause_btn, chart_btn, details_btn, impulse_btn, rerun_strat_btn, rerun_impulse_btn, tv_btn])
+
+    # Build and return table row
+    return html.Tr([
+        html.Td(task_id_str[:8], style={"minWidth": "80px"}),
+        html.Td(t.status, style={"minWidth": "80px"}),
+        html.Td(f"{t.progress:.1f}%", style={"minWidth": "70px"}),
+        html.Td(", ".join(t.symbols), style={"minWidth": "100px"}),
+        html.Td(t.mode, style={"minWidth": "70px"}),
+        html.Td(direction_display, style={"minWidth": "80px"}),
+        html.Td(signal_time_display, style={"minWidth": "120px"}),
+        html.Td(first_event_display, style={"minWidth": "120px"}),
+        html.Td(pin_display, style={"minWidth": "60px"}),
+        html.Td(price_change_display, style={"minWidth": "80px"}),
+        html.Td(reached_display, style={"minWidth": "70px"}),
+        html.Td(reversed_display, style={"minWidth": "70px"}),
+        html.Td(hit_1_display, style={"minWidth": "50px"}),
+        html.Td(hit_1_5_display, style={"minWidth": "60px"}),
+        html.Td(hit_2_display, style={"minWidth": "50px"}),
+        html.Td("Yes" if t.first_hit_1_expected else "No", style={"minWidth": "50px"}),
+        html.Td(fmt_time_ui(t.first_hit_1_expected_time), style={"minWidth": "140px"}),
+        html.Td("Yes" if t.first_hit_1_5_expected else "No", style={"minWidth": "60px"}),
+        html.Td(fmt_time_ui(t.first_hit_1_5_expected_time), style={"minWidth": "140px"}),
+        html.Td("Yes" if t.first_hit_2_expected else "No", style={"minWidth": "50px"}),
+        html.Td(fmt_time_ui(t.first_hit_2_expected_time), style={"minWidth": "140px"}),
+        html.Td("Yes" if t.first_hit_1_opposite else "No", style={"minWidth": "50px"}),
+        html.Td(fmt_time_ui(t.first_hit_1_opposite_time), style={"minWidth": "140px"}),
+        html.Td("Yes" if t.first_hit_1_5_opposite else "No", style={"minWidth": "60px"}),
+        html.Td(fmt_time_ui(t.first_hit_1_5_opposite_time), style={"minWidth": "140px"}),
+        html.Td("Yes" if t.first_hit_2_opposite else "No", style={"minWidth": "50px"}),
+        html.Td(fmt_time_ui(t.first_hit_2_opposite_time), style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.max_adverse_move_pct), style={"minWidth": "100px"}, className="strike-through" if not t.reached_level else ""),
+        html.Td(fmt_time_ui(t.max_adverse_time), style={"minWidth": "140px"}, className="strike-through" if not t.reached_level else ""),
+        html.Td(fmt_dd_ui(t.max_expected_move_pct), style={"minWidth": "100px"}, className="strike-through" if not t.reached_level else ""),
+        html.Td(fmt_time_ui(t.max_expected_time), style={"minWidth": "140px"}, className="strike-through" if not t.reached_level else ""),
+        html.Td("Not returned" if not t.returned_to_signal else fmt_dd_ui(t.max_adverse_before_return_pct), style={"minWidth": "140px"}),
+        html.Td(fmt_time_ui(t.max_adverse_before_return_time) if t.returned_to_signal else "-", style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.max_adverse_sgnl_pct), style={"minWidth": "100px"}),
+        html.Td(fmt_time_ui(t.max_adverse_sgnl_time), style={"minWidth": "140px"}),
+        html.Td("Not returned" if not t.returned_to_sgnl else fmt_dd_ui(t.max_adverse_before_return_sgnl_pct), style={"minWidth": "140px"}),
+        html.Td(fmt_time_ui(t.max_adverse_before_return_sgnl_time) if t.returned_to_sgnl else "-", style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.max_expected_sgnl_pct), style={"minWidth": "100px"}),
+        html.Td(fmt_time_ui(t.max_expected_sgnl_time), style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.drawdown_before_level), style={"minWidth": "80px"}),
+        html.Td(fmt_time_ui(t.drawdown_before_level_time), style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.drawdown_before_1pct), style={"minWidth": "80px"}),
+        html.Td(fmt_time_ui(t.drawdown_before_1pct_time), style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.drawdown_before_1_5pct), style={"minWidth": "80px"}),
+        html.Td(fmt_time_ui(t.drawdown_before_1_5pct_time), style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.drawdown_before_2pct), style={"minWidth": "80px"}),
+        html.Td(fmt_time_ui(t.drawdown_before_2pct_time), style={"minWidth": "140px"}),
+        html.Td(strategy_display, style={"minWidth": "120px"}),
+        html.Td(confidence_display, style={"minWidth": "80px"}),
+        html.Td(impulse_display, style={"minWidth": "80px"}),
+        html.Td(log_display, style={"minWidth": "200px"}),
+        html.Td(button_cell, style={"minWidth": "180px"})
+    ])
+
+
+def render_task_table_header():
+    """
+    Render the table header with all column titles.
+    Output: html.Thead component with sticky positioning
+    """
+    return html.Thead(html.Tr([
+        html.Th("ID", style={"minWidth": "80px"}),
+        html.Th("Status", style={"minWidth": "80px"}),
+        html.Th("Progress", style={"minWidth": "70px"}),
+        html.Th("Symbols", style={"minWidth": "100px"}),
+        html.Th("Mode", style={"minWidth": "70px"}),
+        html.Th("Direction", style={"minWidth": "80px"}),
+        html.Th("Signal Time", style={"minWidth": "120px"}),
+        html.Th("First Event", style={"minWidth": "120px"}),
+        html.Th("Pin?", style={"minWidth": "60px"}),
+        html.Th("Price Δ% (sgnl-lvl)", style={"minWidth": "80px"}),
+        html.Th("Reached", style={"minWidth": "70px"}),
+        html.Th("Reversed", style={"minWidth": "70px"}),
+        html.Th("Hit 1% (lvl-fwd.dir)", style={"minWidth": "50px"}),
+        html.Th("Hit 1.5% (lvl-fwd.dir)", style={"minWidth": "60px"}),
+        html.Th("Hit 2% (lvl-fwd.dir)", style={"minWidth": "50px"}),
+        html.Th("1st 1% Exp", style={"minWidth": "50px"}),
+        html.Th("Time 1% Exp", style={"minWidth": "140px"}),
+        html.Th("1st 1.5% Exp", style={"minWidth": "60px"}),
+        html.Th("Time 1.5% Exp", style={"minWidth": "140px"}),
+        html.Th("1st 2% Exp", style={"minWidth": "50px"}),
+        html.Th("Time 2% Exp", style={"minWidth": "140px"}),
+        html.Th("1st 1% Opp", style={"minWidth": "50px"}),
+        html.Th("Time 1% Opp", style={"minWidth": "140px"}),
+        html.Th("1st 1.5% Opp", style={"minWidth": "60px"}),
+        html.Th("Time 1.5% Opp", style={"minWidth": "140px"}),
+        html.Th("1st 2% Opp", style={"minWidth": "50px"}),
+        html.Th("Time 2% Opp", style={"minWidth": "140px"}),
+        html.Th("Max Adv %(lvl)", style={"minWidth": "100px"}),
+        html.Th("Max Adv T(lvl)", style={"minWidth": "140px"}),
+        html.Th("Max Exp %(lvl)", style={"minWidth": "100px"}),
+        html.Th("Max Exp T(lvl)", style={"minWidth": "140px"}),
+        html.Th("Max Adv %(sgnl)", style={"minWidth": "100px"}),
+        html.Th("Max Adv T(sgnl)", style={"minWidth": "140px"}),
+        html.Th("Max Exp %(sgnl)", style={"minWidth": "100px"}),
+        html.Th("Max Exp T(sgnl)", style={"minWidth": "140px"}),           
+        html.Th("Max Adv %(bef ret lvl)", style={"minWidth": "140px"}),
+        html.Th("Time (bef ret lvl)", style={"minWidth": "140px"}),
+        html.Th("Max Adv %(bef ret sgnl)", style={"minWidth": "140px"}),
+        html.Th("Time (bef ret sgnl)", style={"minWidth": "140px"}),
+        html.Th("DD% (Lvl)", style={"minWidth": "80px"}),
+        html.Th("DD Time (Lvl)", style={"minWidth": "140px"}),
+        html.Th("DD% (1%)", style={"minWidth": "80px"}),
+        html.Th("DD Time (1%)", style={"minWidth": "140px"}),
+        html.Th("DD% (1.5%)", style={"minWidth": "80px"}),
+        html.Th("DD Time (1.5%)", style={"minWidth": "140px"}),
+        html.Th("DD% (2%)", style={"minWidth": "80px"}),
+        html.Th("DD Time (2%)", style={"minWidth": "140px"}),
+        html.Th("Strategy", style={"minWidth": "120px"}),
+        html.Th("Confidence", style={"minWidth": "80px"}),
+        html.Th("Impulse #", style={"minWidth": "80px"}),
+        html.Th("Log", style={"minWidth": "200px"}),
+        html.Th("Actions", style={"minWidth": "180px"})
+    ]), style={'position': 'sticky', 'top': 0, 'backgroundColor': '#f0f0f0', 'zIndex': 10})
+
+
+def render_pagination_nav(current_page, total_pages):
+    """
+    Render pagination navigation buttons.
+    Input: Current page number (0-indexed), total pages count
+    Output: html.Div with navigation buttons
+    """
+    nav_buttons = []
+    nav_buttons.append(html.Button("<< Prev", id={"type":"page-nav","index":"prev"}, disabled=(current_page==0), style={"margin":"2px"}))
+    for p in range(total_pages):
+        btn_style = {"margin":"2px", "padding":"2px 6px", "fontWeight":"bold" if p==current_page else "normal"}
+        nav_buttons.append(html.Button(str(p+1), id={"type":"page-nav","index":p}, style=btn_style))
+    nav_buttons.append(html.Button("Next >>", id={"type":"page-nav","index":"next"}, disabled=(current_page==total_pages-1), style={"margin":"2px"}))
+    return html.Div(nav_buttons, style={"display":"flex", "alignItems":"center", "marginBottom":"8px", "justifyContent":"center"})
+
+
+def render_basic_stats_table(completed_count, total_tasks, avg_adv, avg_dd):
+    """
+    Render basic statistics table (completion rate, averages).
+    Input: Pre-calculated statistics
+    Output: html.Table with basic stats
+    """
+    stats_rows = [
+        html.Tr([html.Td("✅ Task Completed (Total)"), html.Td(str(completed_count))]),
+        html.Tr([html.Td("📦 Total Tasks"), html.Td(str(total_tasks))]),
+        html.Tr([html.Td("📉 Avg Max Adverse (All)"), html.Td(fmt_dd_ui(avg_adv))]),
+        html.Tr([html.Td("📉 Avg Drawdown Lvl (All)"), html.Td(fmt_dd_ui(avg_dd))])
+    ]
+    return html.Table([html.Tbody(stats_rows)], style={"border": "1px solid #ccc", "padding": "5px", "fontSize": "13px", "backgroundColor": "#f9f9f9"})
+
+
+def render_signal_stats_table(tasks):
+    """
+    Render detailed signal performance statistics table.
+    Input: Full list of task objects (for iteration)
+    Output: html.Table with comprehensive signal stats
+    Note: This function DOES iterate and calculate stats from raw task data.
+          This is intentional as it's a calculation function, not pure rendering.
+          In future phases, this calculation logic will be extracted separately.
+    """
+    total_tasks = len(tasks)
+    reached_level_cnt = sum(1 for t in tasks if t.reached_level)
+    reversed_dir_cnt = sum(1 for t in tasks if t.reversed_direction)
+    hit_1_cnt = sum(1 for t in tasks if t.reached_level and t.hit_1)
+    hit_1_5_cnt = sum(1 for t in tasks if t.reached_level and t.hit_1_5)
+    hit_2_cnt = sum(1 for t in tasks if t.reached_level and t.hit_2)
+    
+    def fmt_stat(stat_count, total):
+        if total == 0: return "0 / 0 (0.0%)"
+        return f"{stat_count} / {total} ({(stat_count/total)*100:.1f}%)"
+
+    # ----- Max Adverse Distribution Stats (compact format) -----
+    def get_adverse_range_ui(pct):
+        if pct is None or (isinstance(pct, float) and pd.isna(pct)):
+            return None
+        if 0 <= pct < 0.5: return "0-0.5%"
+        elif 0.5 <= pct < 1: return "0.5-1%"
+        elif 1 <= pct < 2: return "1-2%"
+        elif 2 <= pct < 3: return "2-3%"
+        elif 3 <= pct < 4: return "3-4%"
+        elif 4 <= pct < 5: return "4-5%"
+        elif 5 <= pct < 10: return "5-10%"
+        elif 10 <= pct < 20: return "10-20%"
+        elif 20 <= pct < 30: return "20-30%"
+        elif pct >= 30: return ">30%"
+        return None
+
+    # Count tasks in each adverse range (only for reached_level tasks)
+    adverse_counts = {}
+    for t in tasks:
+        adv = t.max_adverse_move_pct
+        if t.reached_level and adv is not None and not (isinstance(adv, float) and pd.isna(adv)):
+            range_key = get_adverse_range_ui(adv)
+            if range_key:
+                adverse_counts[range_key] = adverse_counts.get(range_key, 0) + 1
+
+    # Format as two compact rows (5 ranges each) to save vertical space
+    ranges = ["0-0.5%", "0.5-1%", "1-2%", "2-3%", "3-4%", "4-5%", "5-10%", "10-20%", "20-30%", ">30%"]
+    row1_adv = " | ".join([f"{r}:{adverse_counts.get(r,0)}" for r in ranges[:5]])
+    row2_adv = " | ".join([f"{r}:{adverse_counts.get(r,0)}" for r in ranges[5:]])
+
+    # Calculate cumulative totals for Max Adverse
+    adv_05_plus_total = 0
+    adv_4_plus_total = 0
+    for t in tasks:
+        adv = t.max_adverse_move_pct
+        if t.reached_level and adv is not None and not (isinstance(adv, float) and pd.isna(adv)):
+            if adv >= 0.5:
+                adv_05_plus_total += 1
+            if adv >= 4.0:
+                adv_4_plus_total += 1
+
+    # Calculate distribution & cumulative totals for Max Expected
+    exp_counts = {}
+    exp_05_plus_total = 0
+    exp_4_plus_total = 0
+    for t in tasks:
+        exp = t.max_expected_move_pct
+        if t.reached_level and exp is not None and not (isinstance(exp, float) and pd.isna(exp)):
+            range_key = get_adverse_range_ui(exp)
+            if range_key:
+                exp_counts[range_key] = exp_counts.get(range_key, 0) + 1
+            if exp >= 0.5:
+                exp_05_plus_total += 1
+            if exp >= 4.0:
+                exp_4_plus_total += 1
+                
+    row1_exp = " | ".join([f"{r}:{exp_counts.get(r,0)}" for r in ranges[:5]])
+    row2_exp = " | ".join([f"{r}:{exp_counts.get(r,0)}" for r in ranges[5:]])
+
+    # Define uniform style for all cells in the summary table
+    td_style = {"fontSize": "13px", "fontWeight": "normal", "padding": "2px 5px"}
+    
+    # Calculate (sgnl) statistics for Adverse & Expected
+    adv_sgnl_counts = {}; exp_sgnl_counts = {}
+    adv_sgnl_05 = 0; adv_sgnl_4 = 0; exp_sgnl_05 = 0; exp_sgnl_4 = 0
+    for t in tasks:
+        adv_s = t.max_adverse_sgnl_pct
+        if adv_s is not None and not (isinstance(adv_s, float) and pd.isna(adv_s)):
+            r = get_adverse_range_ui(adv_s)
+            if r: adv_sgnl_counts[r] = adv_sgnl_counts.get(r, 0) + 1
+            if adv_s >= 0.5: adv_sgnl_05 += 1
+            if adv_s >= 4.0: adv_sgnl_4 += 1
+        exp_s = t.max_expected_sgnl_pct
+        if exp_s is not None and not (isinstance(exp_s, float) and pd.isna(exp_s)):
+            r = get_adverse_range_ui(exp_s)
+            if r: exp_sgnl_counts[r] = exp_sgnl_counts.get(r, 0) + 1
+            if exp_s >= 0.5: exp_sgnl_05 += 1
+            if exp_s >= 4.0: exp_sgnl_4 += 1
+            
+    row1_adv_s = " | ".join([f"{r}:{adv_sgnl_counts.get(r,0)}" for r in ranges[:5]])
+    row2_adv_s = " | ".join([f"{r}:{adv_sgnl_counts.get(r,0)}" for r in ranges[5:]])
+    row1_exp_s = " | ".join([f"{r}:{exp_sgnl_counts.get(r,0)}" for r in ranges[:5]])
+    row2_exp_s = " | ".join([f"{r}:{exp_sgnl_counts.get(r,0)}" for r in ranges[5:]])
+    
+    # Delta Price (sgnl to lvl) Distribution
+    delta_counts = {k: 0 for k in ranges}
+    delta_05_plus_total = 0
+    delta_4_plus_total = 0
+    for t in tasks:
+        dp = t.price_change_pct
+        if dp is not None and not (isinstance(dp, float) and pd.isna(dp)):
+            val = abs(dp)
+            r = get_adverse_range_ui(val)
+            if r:
+                delta_counts[r] += 1
+            if val >= 0.5: delta_05_plus_total += 1
+            if val >= 4.0: delta_4_plus_total += 1
+
+    row1_delta = " | ".join([f"{r}:{delta_counts[r]}" for r in ranges[:5]])
+    row2_delta = " | ".join([f"{r}:{delta_counts[r]}" for r in ranges[5:]])
+
+    signal_stats_rows = [
+        html.Tr([html.Td("Reached Level", style=td_style), html.Td(fmt_stat(reached_level_cnt, total_tasks), style=td_style)]),
+        html.Tr([html.Td("Reversed Direction", style=td_style), html.Td(fmt_stat(reversed_dir_cnt, total_tasks), style=td_style)]),
+        html.Tr([html.Td("Hit 1% (from level)", style=td_style), html.Td(fmt_stat(hit_1_cnt, total_tasks), style=td_style)]),
+        html.Tr([html.Td("Hit 1.5% (from level)", style=td_style), html.Td(fmt_stat(hit_1_5_cnt, total_tasks), style=td_style)]),
+        html.Tr([html.Td("Hit 2% (from level)", style=td_style), html.Td(fmt_stat(hit_2_cnt, total_tasks), style=td_style)]),
+        # Max Adverse (lvl) Rows
+        html.Tr([html.Td("Max Adv 0-4% (lvl)", style=td_style), html.Td(row1_adv, style=td_style)]),
+        html.Tr([html.Td("Max Adv 4%+ (lvl)", style=td_style), html.Td(row2_adv, style=td_style)]),
+        html.Tr([html.Td("Max Adv 0.5%+ Total (lvl)", style=td_style), html.Td(str(adv_05_plus_total), style=td_style)]),
+        html.Tr([html.Td("Max Adv 4%+ Total (lvl)", style=td_style), html.Td(str(adv_4_plus_total), style=td_style)]),
+        # Max Expected (lvl) Rows
+        html.Tr([html.Td("Max Exp 0-4% (lvl)", style=td_style), html.Td(row1_exp, style=td_style)]),
+        html.Tr([html.Td("Max Exp 4%+ (lvl)", style=td_style), html.Td(row2_exp, style=td_style)]),
+        html.Tr([html.Td("Max Exp 0.5%+ Total (lvl)", style=td_style), html.Td(str(exp_05_plus_total), style=td_style)]),
+        html.Tr([html.Td("Max Exp 4%+ Total (lvl)", style=td_style), html.Td(str(exp_4_plus_total), style=td_style)]),
+        # Max Adverse (sgnl) Rows
+        html.Tr([html.Td("Max Adv 0-4% (sgnl)", style=td_style), html.Td(row1_adv_s, style=td_style)]),
+        html.Tr([html.Td("Max Adv 4%+ (sgnl)", style=td_style), html.Td(row2_adv_s, style=td_style)]),
+        html.Tr([html.Td("Max Adv 0.5%+ Total (sgnl)", style=td_style), html.Td(str(adv_sgnl_05), style=td_style)]),
+        html.Tr([html.Td("Max Adv 4%+ Total (sgnl)", style=td_style), html.Td(str(adv_sgnl_4), style=td_style)]),
+        # Max Expected (sgnl) Rows
+        html.Tr([html.Td("Max Exp 0-4% (sgnl)", style=td_style), html.Td(row1_exp_s, style=td_style)]),
+        html.Tr([html.Td("Max Exp 4%+ (sgnl)", style=td_style), html.Td(row2_exp_s, style=td_style)]),
+        html.Tr([html.Td("Max Exp 0.5%+ Total (sgnl)", style=td_style), html.Td(str(exp_sgnl_05), style=td_style)]),
+        html.Tr([html.Td("Max Exp 4%+ Total (sgnl)", style=td_style), html.Td(str(exp_sgnl_4), style=td_style)]),
+        # Delta Price Rows
+        html.Tr([html.Td("Delta Price 0-4%", style=td_style), html.Td(row1_delta, style=td_style)]),
+        html.Tr([html.Td("Delta Price 4%+", style=td_style), html.Td(row2_delta, style=td_style)]),
+        html.Tr([html.Td("Delta Price 0.5%+ Total", style=td_style), html.Td(str(delta_05_plus_total), style=td_style)]),
+        html.Tr([html.Td("Delta Price 4%+ Total", style=td_style), html.Td(str(delta_4_plus_total), style=td_style)]),
+    ]
+    return html.Table([html.Tbody(signal_stats_rows)], style={"border": "1px solid #4a90e2", "padding": "5px", "marginTop": "10px", "backgroundColor": "#f0f7ff"})
+
+
 def update_task_table_only(current_page, version, lock_state, analysis_trigger):
     """Render task table ONLY. Uses aggressive caching to skip HTML generation on page changes."""
     global golden_task_store_data, golden_store_version, _page_html_cache, _cached_golden_version, cached_signal_stats_html, cached_small_stats_data, stats_cache_version
@@ -4114,298 +4230,22 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
     update_task_table_only._last_golden_version = current_golden_version
     update_task_table_only._last_page = current_page
     
-    # Pre-calculate helper functions ONCE - OPTIMIZED with native datetime
-    from datetime import datetime, timezone
-    
-    def fmt_time(ts):
-        """⚡ ULTRA-FAST timestamp formatting - NO pandas calls"""
-        if ts is None: return "-"
-        try:
-            if isinstance(ts, (float, np.floating)) and pd.isna(ts): return "-"
-            if isinstance(ts, (datetime, pd.Timestamp)):
-                return ts.strftime("%Y-%m-%d %H:%M")
-            if isinstance(ts, str):
-                # ⚡ FAST PATH: Handle ISO-8601 strings directly (85x faster than pandas)
-                ts_clean = ts.strip()
-                if ts_clean.endswith('Z'):
-                    ts_clean = ts_clean[:-1]
-                if 'T' in ts_clean:
-                    # ISO format: 2024-01-15T10:30:45.123
-                    if '.' in ts_clean:
-                        dt = datetime.strptime(ts_clean.split('.')[0], "%Y-%m-%dT%H:%M:%S")
-                    else:
-                        dt = datetime.strptime(ts_clean, "%Y-%m-%dT%H:%M:%S")
-                    return dt.strftime("%Y-%m-%d %H:%M")
-                # Try numeric string
-                try:
-                    ts_num = float(ts_clean)
-                    return datetime.fromtimestamp(ts_num / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-                except ValueError:
-                    pass
-            # Numeric timestamp (milliseconds)
-            if isinstance(ts, (int, float)):
-                return datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-        except Exception:
-            return "-"
-        # Fallback to pandas (slow path - should rarely happen)
-        try:
-            return pd.to_datetime(ts).strftime("%Y-%m-%d %H:%M")
-        except Exception:
-            return "-"
-    
-    def fmt_dd(val):
-        if val is None: return "-"
-        if isinstance(val, (float, np.floating)) and pd.isna(val): return "-"
-        try:
-            return f"{float(val):.2f}%"
-        except Exception:
-            return "-"
-    
     timer.check("Step 3: Helper Functions Setup")
     
-    # Generate rows for visible tasks ONLY (300 max)
+    # Generate rows for visible tasks ONLY (300 max) using extracted UI function
     print(f"[TRACE] 🚀 Starting row generation for {len(visible_tasks)} tasks...")
-    rows = []
-    row_count = 0
     t_row_start = time.time()
-    
-    for t in visible_tasks:
-        row_count += 1
-        # ⚡ OPTIMIZATION: Direct attribute access instead of getattr where possible
-        direction_display = t.signal_direction if t.signal_direction else "-"
-        # ⚡ CRITICAL OPTIMIZATION: Use fmt_time helper (native datetime) instead of pd.to_datetime
-        signal_time_display = fmt_time(t.signal_time) if t.signal_time else "-"
-        first_event_display = fmt_time(t.first_event_time)
-        pin_display = "Yes" if t.first_event_is_pin else "No" if t.first_event_time else "-"
-        price_change_display = f"{t.price_change_pct:.2f}%" if t.price_change_pct is not None else "-"
-        reached_display = "Yes" if t.reached_level else "No"
-        reversed_display = "Yes" if t.reversed_direction else "No"
-        hit_1_display = "Yes" if t.hit_1 else "No"
-        hit_1_5_display = "Yes" if t.hit_1_5 else "No"
-        hit_2_display = "Yes" if t.hit_2 else "No"
-        
-        strategy_display = t.strategy_log_summary if t.strategy_log_summary else '-'
-        strategy_conf = t.strategy_confidence if t.strategy_confidence else 0
-        confidence_display = f"{strategy_conf:.1f}%" if strategy_conf else "-"
-        
-        # ⚡ OPTIMIZATION: Count impulses once and cache
-        impulse_count = sum(1 for sig in t.strategy_signals if sig.get('type') == 'impulse')
-        impulse_display = str(impulse_count)
-        
-        # ✅ LOGIC: Respect the hide_logs checkbox setting per task
-        if t.hide_logs:
-            log_display = html.Span("Logs are hidden", style={"color": "#888", "fontStyle": "italic", "fontSize": "12px"})
-        else:
-            # 🔧 PERFORMANCE: Replace heavy dcc.Textarea with lightweight html.Div
-            log_text = "\n".join(t.log) if t.log else "No logs yet..."
-            log_display = html.Div(
-                log_text,
-                style={
-                    "width": "100%", 
-                    "maxHeight": "100px", 
-                    "minHeight": "50px",
-                    "fontFamily": "monospace", 
-                    "fontSize": "11px", 
-                    "overflowY": "auto",
-                    "whiteSpace": "pre-wrap",
-                    "wordWrap": "break-word",
-                    "padding": "4px",
-                    "border": "1px solid #ddd",
-                    "borderRadius": "3px",
-                    "backgroundColor": "#fafafa"
-                }
-            )
-            
-        # 🔧 PERFORMANCE: Build buttons with minimal operations
-        task_id_str = str(t.task_id)
-        is_completed = t.status == "completed"
-        btn_disabled = "not-allowed" if not is_completed else "pointer"
-        btn_opacity = "0.6" if not is_completed else "1"
-        
-        stop_btn = html.Div("Stop", id=f"btn-stop-{task_id_str}",
-            **{"data-action": "stop", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#ffcccc", 
-                   "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"},
-            className="interactive-button")
-        
-        pause_label = "Resume" if t.paused else "Pause"
-        pause_bg = "#fff3cd" if t.paused else "#d1ecf1"
-        pause_btn = html.Div(pause_label, id=f"btn-pause-{task_id_str}",
-            **{"data-action": "pause", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": pause_bg, 
-                   "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"},
-            className="interactive-button")
-        
-        chart_btn = html.Div("Chart", id=f"btn-chart-{task_id_str}",
-            **{"data-action": "chart", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
-                   "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
-                   "fontSize": "11px", "opacity": btn_opacity},
-            className="interactive-button")
-        
-        details_btn = html.Div("Details", id=f"btn-details-{task_id_str}",
-            **{"data-action": "details", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
-                   "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
-                   "fontSize": "11px", "opacity": btn_opacity},
-            className="interactive-button")
-        
-        impulse_has_data = is_completed and impulse_count > 0
-        impulse_btn = html.Div("Impulse", id=f"btn-impulse-{task_id_str}",
-            **{"data-action": "impulse", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if impulse_has_data else "#e9ecef", 
-                   "borderRadius": "3px", "cursor": "pointer" if impulse_has_data else "not-allowed", 
-                   "display": "inline-block", "fontSize": "11px", 
-                   "opacity": "1" if impulse_has_data else "0.6"},
-            className="interactive-button")
-        
-        rerun_strat_btn = html.Div("Re‑run Strategy", id=f"btn-rerun-strat-{task_id_str}",
-            **{"data-action": "rerun-strat", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "3px 6px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
-                   "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
-                   "fontSize": "9px", "opacity": btn_opacity},
-            className="interactive-button")
-        
-        rerun_impulse_btn = html.Div("Re‑run Impulse", id=f"btn-rerun-impulse-{task_id_str}",
-            **{"data-action": "rerun-impulse", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "3px 6px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
-                   "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
-                   "fontSize": "9px", "opacity": btn_opacity},
-            className="interactive-button")
-        
-        # 📺 TV Button
-        symbol = t.symbols[0] if t.symbols else ""
-        tv_url = f"https://www.tradingview.com/chart/?symbol=BYBIT:{symbol}&interval={t.timeframe}"
-        tv_btn = html.A(
-            html.Div("TV", style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#e7f3ff", 
-                                  "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"}),
-            href=tv_url, target="_blank", title="Open TradingView Chart"
-        )
-
-        button_cell = html.Div([stop_btn, pause_btn, chart_btn, details_btn, impulse_btn, rerun_strat_btn, rerun_impulse_btn, tv_btn])
-
-        # ⚡ OPTIMIZATION: Use cached attribute values
-        rows.append(html.Tr([
-            html.Td(task_id_str[:8], style={"minWidth": "80px"}),
-            html.Td(t.status, style={"minWidth": "80px"}),
-            html.Td(f"{t.progress:.1f}%", style={"minWidth": "70px"}),
-            html.Td(", ".join(t.symbols), style={"minWidth": "100px"}),
-            html.Td(t.mode, style={"minWidth": "70px"}),
-            html.Td(direction_display, style={"minWidth": "80px"}),
-            html.Td(signal_time_display, style={"minWidth": "120px"}),
-            html.Td(first_event_display, style={"minWidth": "120px"}),
-            html.Td(pin_display, style={"minWidth": "60px"}),
-            html.Td(price_change_display, style={"minWidth": "80px"}),
-            html.Td(reached_display, style={"minWidth": "70px"}),
-            html.Td(reversed_display, style={"minWidth": "70px"}),
-            html.Td(hit_1_display, style={"minWidth": "50px"}),
-            html.Td(hit_1_5_display, style={"minWidth": "60px"}),
-            html.Td(hit_2_display, style={"minWidth": "50px"}),
-            html.Td("Yes" if t.first_hit_1_expected else "No", style={"minWidth": "50px"}),
-            html.Td(fmt_time(t.first_hit_1_expected_time), style={"minWidth": "140px"}),
-            html.Td("Yes" if t.first_hit_1_5_expected else "No", style={"minWidth": "60px"}),
-            html.Td(fmt_time(t.first_hit_1_5_expected_time), style={"minWidth": "140px"}),
-            html.Td("Yes" if t.first_hit_2_expected else "No", style={"minWidth": "50px"}),
-            html.Td(fmt_time(t.first_hit_2_expected_time), style={"minWidth": "140px"}),
-            html.Td("Yes" if t.first_hit_1_opposite else "No", style={"minWidth": "50px"}),
-            html.Td(fmt_time(t.first_hit_1_opposite_time), style={"minWidth": "140px"}),
-            html.Td("Yes" if t.first_hit_1_5_opposite else "No", style={"minWidth": "60px"}),
-            html.Td(fmt_time(t.first_hit_1_5_opposite_time), style={"minWidth": "140px"}),
-            html.Td("Yes" if t.first_hit_2_opposite else "No", style={"minWidth": "50px"}),
-            html.Td(fmt_time(t.first_hit_2_opposite_time), style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.max_adverse_move_pct), style={"minWidth": "100px"}, className="strike-through" if not t.reached_level else ""),
-            html.Td(fmt_time(t.max_adverse_time), style={"minWidth": "140px"}, className="strike-through" if not t.reached_level else ""),
-            html.Td(fmt_dd(t.max_expected_move_pct), style={"minWidth": "100px"}, className="strike-through" if not t.reached_level else ""),
-            html.Td(fmt_time(t.max_expected_time), style={"minWidth": "140px"}, className="strike-through" if not t.reached_level else ""),
-            html.Td("Not returned" if not t.returned_to_signal else fmt_dd(t.max_adverse_before_return_pct), style={"minWidth": "140px"}),
-            html.Td(fmt_time(t.max_adverse_before_return_time) if t.returned_to_signal else "-", style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.max_adverse_sgnl_pct), style={"minWidth": "100px"}),
-            html.Td(fmt_time(t.max_adverse_sgnl_time), style={"minWidth": "140px"}),
-            html.Td("Not returned" if not t.returned_to_sgnl else fmt_dd(t.max_adverse_before_return_sgnl_pct), style={"minWidth": "140px"}),
-            html.Td(fmt_time(t.max_adverse_before_return_sgnl_time) if t.returned_to_sgnl else "-", style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.max_expected_sgnl_pct), style={"minWidth": "100px"}),
-            html.Td(fmt_time(t.max_expected_sgnl_time), style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.drawdown_before_level), style={"minWidth": "80px"}),
-            html.Td(fmt_time(t.drawdown_before_level_time), style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.drawdown_before_1pct), style={"minWidth": "80px"}),
-            html.Td(fmt_time(t.drawdown_before_1pct_time), style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.drawdown_before_1_5pct), style={"minWidth": "80px"}),
-            html.Td(fmt_time(t.drawdown_before_1_5pct_time), style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.drawdown_before_2pct), style={"minWidth": "80px"}),
-            html.Td(fmt_time(t.drawdown_before_2pct_time), style={"minWidth": "140px"}),
-            html.Td(strategy_display, style={"minWidth": "120px"}),
-            html.Td(confidence_display, style={"minWidth": "80px"}),
-            html.Td(impulse_display, style={"minWidth": "80px"}),
-            html.Td(log_display, style={"minWidth": "200px"}),
-            html.Td(button_cell, style={"minWidth": "180px"})
-        ]))
-        
-        # Log progress every 100 rows
-        if row_count % 100 == 0:
-            elapsed = time.time() - t_row_start
-            print(f"[TRACE]   └─ Generated {row_count}/{len(visible_tasks)} rows ({elapsed:.2f}s)")
+    rows = [render_task_table_row(t) for t in visible_tasks]
+    row_count = len(rows)
     
     row_elapsed = time.time() - t_row_start
     print(f"[TRACE] ✓ Generated {row_count} rows in {row_elapsed:.2f}s ({row_elapsed/row_count*1000:.1f}ms per row)")
     timer.check(f"Step 4: Row Generation ({row_count} rows)")
     
-    # Build table HTML
+    # Build table HTML using extracted UI function
     t_table_start = time.time()
     table = html.Table([
-        html.Thead(html.Tr([
-            html.Th("ID", style={"minWidth": "80px"}),
-            html.Th("Status", style={"minWidth": "80px"}),
-            html.Th("Progress", style={"minWidth": "70px"}),
-            html.Th("Symbols", style={"minWidth": "100px"}),
-            html.Th("Mode", style={"minWidth": "70px"}),
-            html.Th("Direction", style={"minWidth": "80px"}),
-            html.Th("Signal Time", style={"minWidth": "120px"}),
-            html.Th("First Event", style={"minWidth": "120px"}),
-            html.Th("Pin?", style={"minWidth": "60px"}),
-            html.Th("Price Δ% (sgnl-lvl)", style={"minWidth": "80px"}),
-            html.Th("Reached", style={"minWidth": "70px"}),
-            html.Th("Reversed", style={"minWidth": "70px"}),
-            html.Th("Hit 1% (lvl-fwd.dir)", style={"minWidth": "50px"}),
-            html.Th("Hit 1.5% (lvl-fwd.dir)", style={"minWidth": "60px"}),
-            html.Th("Hit 2% (lvl-fwd.dir)", style={"minWidth": "50px"}),
-            html.Th("1st 1% Exp", style={"minWidth": "50px"}),
-            html.Th("Time 1% Exp", style={"minWidth": "140px"}),
-            html.Th("1st 1.5% Exp", style={"minWidth": "60px"}),
-            html.Th("Time 1.5% Exp", style={"minWidth": "140px"}),
-            html.Th("1st 2% Exp", style={"minWidth": "50px"}),
-            html.Th("Time 2% Exp", style={"minWidth": "140px"}),
-            html.Th("1st 1% Opp", style={"minWidth": "50px"}),
-            html.Th("Time 1% Opp", style={"minWidth": "140px"}),
-            html.Th("1st 1.5% Opp", style={"minWidth": "60px"}),
-            html.Th("Time 1.5% Opp", style={"minWidth": "140px"}),
-            html.Th("1st 2% Opp", style={"minWidth": "50px"}),
-            html.Th("Time 2% Opp", style={"minWidth": "140px"}),
-            html.Th("Max Adv %(lvl)", style={"minWidth": "100px"}),
-            html.Th("Max Adv T(lvl)", style={"minWidth": "140px"}),
-            html.Th("Max Exp %(lvl)", style={"minWidth": "100px"}),
-            html.Th("Max Exp T(lvl)", style={"minWidth": "140px"}),
-            html.Th("Max Adv %(sgnl)", style={"minWidth": "100px"}),
-            html.Th("Max Adv T(sgnl)", style={"minWidth": "140px"}),
-            html.Th("Max Exp %(sgnl)", style={"minWidth": "100px"}),
-            html.Th("Max Exp T(sgnl)", style={"minWidth": "140px"}),           
-            html.Th("Max Adv %(bef ret lvl)", style={"minWidth": "140px"}),
-            html.Th("Time (bef ret lvl)", style={"minWidth": "140px"}),
-            html.Th("Max Adv %(bef ret sgnl)", style={"minWidth": "140px"}),
-            html.Th("Time (bef ret sgnl)", style={"minWidth": "140px"}),
-            html.Th("DD% (Lvl)", style={"minWidth": "80px"}),
-            html.Th("DD Time (Lvl)", style={"minWidth": "140px"}),
-            html.Th("DD% (1%)", style={"minWidth": "80px"}),
-            html.Th("DD Time (1%)", style={"minWidth": "140px"}),
-            html.Th("DD% (1.5%)", style={"minWidth": "80px"}),
-            html.Th("DD Time (1.5%)", style={"minWidth": "140px"}),
-            html.Th("DD% (2%)", style={"minWidth": "80px"}),
-            html.Th("DD Time (2%)", style={"minWidth": "140px"}),
-            html.Th("Strategy", style={"minWidth": "120px"}),
-            html.Th("Confidence", style={"minWidth": "80px"}),
-            html.Th("Impulse #", style={"minWidth": "80px"}),
-            html.Th("Log", style={"minWidth": "200px"}),
-            html.Th("Actions", style={"minWidth": "180px"})
-        ]), style={'position': 'sticky', 'top': 0, 'backgroundColor': '#f0f0f0', 'zIndex': 10}),
+        render_task_table_header(),
         html.Tbody(rows)
     ], style={"width": "100%", "borderCollapse": "collapse"})
     print(f"[TRACE] ✓ Built table HTML in {time.time() - t_table_start:.2f}s")
@@ -4426,8 +4266,8 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
         stats_rows = [
             html.Tr([html.Td("✅ Task Completed (Total)"), html.Td(str(completed_count))]),
             html.Tr([html.Td("📦 Total Tasks"), html.Td(str(total_tasks))]),
-            html.Tr([html.Td("📉 Avg Max Adverse (All)"), html.Td(fmt_dd(avg_adv))]),
-            html.Tr([html.Td("📉 Avg Drawdown Lvl (All)"), html.Td(fmt_dd(avg_dd))])
+            html.Tr([html.Td("📉 Avg Max Adverse (All)"), html.Td(fmt_dd_ui(avg_adv))]),
+            html.Tr([html.Td("📉 Avg Drawdown Lvl (All)"), html.Td(fmt_dd_ui(avg_dd))])
         ]
         stats_table = html.Table([html.Tbody(stats_rows)], style={"border": "1px solid #ccc", "padding": "5px", "fontSize": "13px", "backgroundColor": "#f9f9f9"})
         
@@ -4453,8 +4293,8 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
         stats_rows = [
             html.Tr([html.Td("✅ Task Completed (Total)"), html.Td(str(completed_count))]),
             html.Tr([html.Td("📦 Total Tasks"), html.Td(str(total_tasks))]),
-            html.Tr([html.Td("📉 Avg Max Adverse (All)"), html.Td(fmt_dd(avg_adv))]),
-            html.Tr([html.Td("📉 Avg Drawdown Lvl (All)"), html.Td(fmt_dd(avg_dd))])
+            html.Tr([html.Td("📉 Avg Max Adverse (All)"), html.Td(fmt_dd_ui(avg_adv))]),
+            html.Tr([html.Td("📉 Avg Drawdown Lvl (All)"), html.Td(fmt_dd_ui(avg_dd))])
         ]
         stats_table = html.Table([html.Tbody(stats_rows)], style={"border": "1px solid #ccc", "padding": "5px", "fontSize": "13px", "backgroundColor": "#f9f9f9"})
 
@@ -4470,7 +4310,7 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
             return f"{stat_count} / {total} ({(stat_count/total)*100:.1f}%)"
 
         # ----- Max Adverse Distribution Stats (compact format) -----
-        def get_adverse_range(pct):
+        def get_adverse_range_ui(pct):
             if pct is None or (isinstance(pct, float) and pd.isna(pct)):
                 return None
             if 0 <= pct < 0.5: return "0-0.5%"
@@ -4490,7 +4330,7 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
         for t in tasks:
             adv = t.max_adverse_move_pct
             if t.reached_level and adv is not None and not (isinstance(adv, float) and pd.isna(adv)):
-                range_key = get_adverse_range(adv)
+                range_key = get_adverse_range_ui(adv)
                 if range_key:
                     adverse_counts[range_key] = adverse_counts.get(range_key, 0) + 1
 
@@ -4517,7 +4357,7 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
         for t in tasks:
             exp = t.max_expected_move_pct
             if t.reached_level and exp is not None and not (isinstance(exp, float) and pd.isna(exp)):
-                range_key = get_adverse_range(exp)
+                range_key = get_adverse_range_ui(exp)
                 if range_key:
                     exp_counts[range_key] = exp_counts.get(range_key, 0) + 1
                 if exp >= 0.5:
@@ -4537,13 +4377,13 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
         for t in tasks:
             adv_s = t.max_adverse_sgnl_pct
             if adv_s is not None and not (isinstance(adv_s, float) and pd.isna(adv_s)):
-                r = get_adverse_range(adv_s)
+                r = get_adverse_range_ui(adv_s)
                 if r: adv_sgnl_counts[r] = adv_sgnl_counts.get(r, 0) + 1
                 if adv_s >= 0.5: adv_sgnl_05 += 1
                 if adv_s >= 4.0: adv_sgnl_4 += 1
             exp_s = t.max_expected_sgnl_pct
             if exp_s is not None and not (isinstance(exp_s, float) and pd.isna(exp_s)):
-                r = get_adverse_range(exp_s)
+                r = get_adverse_range_ui(exp_s)
                 if r: exp_sgnl_counts[r] = exp_sgnl_counts.get(r, 0) + 1
                 if exp_s >= 0.5: exp_sgnl_05 += 1
                 if exp_s >= 4.0: exp_sgnl_4 += 1
@@ -4561,7 +4401,7 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
             dp = t.price_change_pct
             if dp is not None and not (isinstance(dp, float) and pd.isna(dp)):
                 val = abs(dp)
-                r = get_adverse_range(val)
+                r = get_adverse_range_ui(val)
                 if r:
                     delta_counts[r] += 1
                 if val >= 0.5: delta_05_plus_total += 1
@@ -5097,9 +4937,9 @@ def update_task_chart(task_id, rsi_visible, strategy_visible, impulse_visible, e
 
 # ----- Verification callbacks (unchanged) -----
 @app.callback(
-    Output("start-verify-btn", "disabled"),
-    Output("start-deep-verify-btn", "disabled"),
-    Output("stop-verify-btn", "disabled"),
+    Output("start-verify-btn", "disabled", allow_duplicate=True),
+    Output("start-deep-verify-btn", "disabled", allow_duplicate=True),
+    Output("stop-verify-btn", "disabled", allow_duplicate=True),
     Input("start-verify-btn", "n_clicks"),
     Input("start-deep-verify-btn", "n_clicks"),
     Input("stop-verify-btn", "n_clicks"),
@@ -5131,14 +4971,14 @@ def update_button_states(_):
     return True, True, False
 
 @app.callback(
-    Output("verify-log", "children"),
+    Output("verify-log", "children", allow_duplicate=True),
     Input("verify-interval", "n_intervals")
 )
 def update_verify_log(_):
     return vm.get_logs()
 
 @app.callback(
-    Output("download-report", "data"),
+    Output("download-report", "data", allow_duplicate=True),
     Input("generate-report-btn", "n_clicks"),
     prevent_initial_call=True
 )
@@ -5148,7 +4988,7 @@ def generate_report(_):
     return dcc.send_string(report_str, f"integrity_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
 
 @app.callback(
-    Output("duckdb-result", "children"),
+    Output("duckdb-result", "children", allow_duplicate=True),
     Input("run-duckdb-btn", "n_clicks"),
     prevent_initial_call=True
 )
@@ -5176,7 +5016,7 @@ def run_duckdb_query(_):
         return f"Error: {e}"
 
 @app.callback(
-    Output("chart-timeframe-dropdown", "options"),
+    Output("chart-timeframe-dropdown", "options", allow_duplicate=True),
     Input("chart-symbol-dropdown", "value")
 )
 def update_timeframe_options(selected_symbol):
@@ -5189,7 +5029,7 @@ def update_timeframe_options(selected_symbol):
     return [{"label": tf, "value": tf} for tf in timeframes]
 
 @app.callback(
-    Output("candlestick-chart", "figure"),
+    Output("candlestick-chart", "figure", allow_duplicate=True),
     Input("chart-symbol-dropdown", "value"),
     Input("chart-timeframe-dropdown", "value")
 )
@@ -5246,9 +5086,11 @@ def update_chart(symbol, timeframe):
     fig.update_yaxes(title_text="Volume", row=2, col=1)
     return fig
 
-@app.callback(Output("download-db", "data"),
-              Input("download-db-btn", "n_clicks"),
-              prevent_initial_call=True)
+@app.callback(
+    Output("download-db", "data", allow_duplicate=True),
+    Input("download-db-btn", "n_clicks"),
+    prevent_initial_call=True
+)
 def backup(_):
     zip_name = f"market_data_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
     shutil.make_archive(zip_name.replace('.zip', ''), 'zip', MARKET_DATA_DIR)
@@ -5933,7 +5775,7 @@ def rerun_impulse_on_all(n_clicks, range_mult, vol_mult, body_ratio, wick_ratio,
 
 # ----- Database Maintenance Callbacks -----
 @app.callback(
-    Output("clean-symbol", "options"),
+    Output("clean-symbol", "options", allow_duplicate=True),
     Input("main-tabs", "value")
 )
 def update_clean_symbols(tab):
@@ -5944,7 +5786,7 @@ def update_clean_symbols(tab):
     return [{"label": s, "value": s} for s in symbols]
 
 @app.callback(
-    Output("clean-timeframe", "options"),
+    Output("clean-timeframe", "options", allow_duplicate=True),
     Input("clean-symbol", "value")
 )
 def update_clean_timeframes(symbol):
@@ -5955,7 +5797,7 @@ def update_clean_timeframes(symbol):
     return [{"label": tf, "value": tf} for tf in timeframes]
 
 @app.callback(
-    Output("delete-status", "children"),
+    Output("delete-status", "children", allow_duplicate=True),
     Input("delete-selected-btn", "n_clicks"),
     State("clean-symbol", "value"),
     State("clean-timeframe", "value"),
@@ -5977,7 +5819,7 @@ def delete_selected_data(n_clicks, symbol, timeframe):
         return f"❌ Error deleting: {str(e)}"
 
 @app.callback(
-    Output("delete-all-btn", "disabled"),
+    Output("delete-all-btn", "disabled", allow_duplicate=True),
     Input("confirm-delete-all", "value")
 )
 def enable_delete_all(confirm):
@@ -6091,7 +5933,7 @@ def monitor_stop(n_clicks):
 
 # ----- Re-download ALL Existing Data Callback -----
 @app.callback(
-    Output("redownload-all-status", "children"),
+    Output("redownload-all-status", "children", allow_duplicate=True),
     Input("redownload-all-btn", "n_clicks"),
     prevent_initial_call=True
 )
@@ -6739,6 +6581,9 @@ def trigger_ui_on_recalc_complete(n_intervals, is_disabled):
         return False, dash.no_update
     # Keep current state
     return dash.no_update, dash.no_update
+
+# Register database callbacks
+register_database_callbacks(app)
 
 if __name__ == "__main__":
     app.run(debug=True, port=8050)
