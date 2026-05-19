@@ -28,6 +28,81 @@ from database import (
     DUCKDB_AVAILABLE
 )
 
+# =============================================================================
+# UI HELPER FUNCTIONS - Pure presentation logic (no calculations)
+# These functions format data for display only
+# =============================================================================
+
+def fmt_time_ui(ts):
+    """
+    ⚡ ULTRA-FAST timestamp formatting - NO pandas calls
+    Pure UI function: formats timestamps for table display
+    """
+    if ts is None: return "-"
+    try:
+        if isinstance(ts, (float, np.floating)) and pd.isna(ts): return "-"
+        if isinstance(ts, (datetime, pd.Timestamp)):
+            return ts.strftime("%Y-%m-%d %H:%M")
+        if isinstance(ts, str):
+            # ⚡ FAST PATH: Handle ISO-8601 strings directly (85x faster than pandas)
+            ts_clean = ts.strip()
+            if ts_clean.endswith('Z'):
+                ts_clean = ts_clean[:-1]
+            if 'T' in ts_clean:
+                # ISO format: 2024-01-15T10:30:45.123
+                if '.' in ts_clean:
+                    dt = datetime.strptime(ts_clean.split('.')[0], "%Y-%m-%dT%H:%M:%S")
+                else:
+                    dt = datetime.strptime(ts_clean, "%Y-%m-%dT%H:%M:%S")
+                return dt.strftime("%Y-%m-%d %H:%M")
+            # Try numeric string
+            try:
+                ts_num = float(ts_clean)
+                return datetime.fromtimestamp(ts_num / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+            except ValueError:
+                pass
+        # Numeric timestamp (milliseconds)
+        if isinstance(ts, (int, float)):
+            return datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return "-"
+    # Fallback to pandas (slow path - should rarely happen)
+    try:
+        return pd.to_datetime(ts).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return "-"
+
+def fmt_dd_ui(val):
+    """
+    Format drawdown/adverse value as percentage
+    Pure UI function: formats numeric values for table display
+    """
+    if val is None: return "-"
+    if isinstance(val, (float, np.floating)) and pd.isna(val): return "-"
+    try:
+        return f"{float(val):.2f}%"
+    except Exception:
+        return "-"
+
+def get_adverse_range_ui(pct):
+    """
+    Categorize percentage into ranges for statistics display
+    Pure UI function: returns range category string
+    """
+    if pct is None or (isinstance(pct, float) and pd.isna(pct)):
+        return None
+    if 0 <= pct < 0.5: return "0-0.5%"
+    elif 0.5 <= pct < 1: return "0.5-1%"
+    elif 1 <= pct < 2: return "1-2%"
+    elif 2 <= pct < 3: return "2-3%"
+    elif 3 <= pct < 4: return "3-4%"
+    elif 4 <= pct < 5: return "4-5%"
+    elif 5 <= pct < 10: return "5-10%"
+    elif 10 <= pct < 20: return "10-20%"
+    elif 20 <= pct < 30: return "20-30%"
+    elif pct >= 30: return ">30%"
+    return None
+
 # 🔧 CRITICAL: Global aliases for thread-safe numpy/bisect access in background threads
 np_local_global = None
 bisect_local_global = None
@@ -3473,7 +3548,7 @@ def update_summary_stats_only(version, lock_state):
         return f"{stat_count} / {total} ({(stat_count/total)*100:.1f}%)"
 
     # ----- Max Adverse Distribution Stats -----
-    def get_adverse_range(pct):
+    def get_adverse_range_ui(pct):
         if pct is None or (isinstance(pct, float) and pd.isna(pct)):
             return None
         if 0 <= pct < 0.5: return "0-0.5%"
@@ -3492,7 +3567,7 @@ def update_summary_stats_only(version, lock_state):
     for t in tasks:
         adv = getattr(t, 'max_adverse_move_pct', None)
         if t.reached_level and adv is not None and not (isinstance(adv, float) and pd.isna(adv)):
-            range_key = get_adverse_range(adv)
+            range_key = get_adverse_range_ui(adv)
             if range_key:
                 adverse_counts[range_key] = adverse_counts.get(range_key, 0) + 1
 
@@ -3516,7 +3591,7 @@ def update_summary_stats_only(version, lock_state):
     for t in tasks:
         exp = getattr(t, 'max_expected_move_pct', None)
         if t.reached_level and exp is not None and not (isinstance(exp, float) and pd.isna(exp)):
-            range_key = get_adverse_range(exp)
+            range_key = get_adverse_range_ui(exp)
             if range_key:
                 exp_counts[range_key] = exp_counts.get(range_key, 0) + 1
             if exp >= 0.5:
@@ -3534,13 +3609,13 @@ def update_summary_stats_only(version, lock_state):
     for t in tasks:
         adv_s = getattr(t, 'max_adverse_sgnl_pct', None)
         if adv_s is not None and not (isinstance(adv_s, float) and pd.isna(adv_s)):
-            r = get_adverse_range(adv_s)
+            r = get_adverse_range_ui(adv_s)
             if r: adv_sgnl_counts[r] = adv_sgnl_counts.get(r, 0) + 1
             if adv_s >= 0.5: adv_sgnl_05 += 1
             if adv_s >= 4.0: adv_sgnl_4 += 1
         exp_s = getattr(t, 'max_expected_sgnl_pct', None)
         if exp_s is not None and not (isinstance(exp_s, float) and pd.isna(exp_s)):
-            r = get_adverse_range(exp_s)
+            r = get_adverse_range_ui(exp_s)
             if r: exp_sgnl_counts[r] = exp_sgnl_counts.get(r, 0) + 1
             if exp_s >= 0.5: exp_sgnl_05 += 1
             if exp_s >= 4.0: exp_sgnl_4 += 1
@@ -3557,7 +3632,7 @@ def update_summary_stats_only(version, lock_state):
         dp = getattr(t, 'price_change_pct', None)
         if dp is not None and not (isinstance(dp, float) and pd.isna(dp)):
             val = abs(dp)
-            r = get_adverse_range(val)
+            r = get_adverse_range_ui(val)
             if r:
                 delta_counts[r] += 1
             if val >= 0.5: delta_05_plus_total += 1
@@ -3624,6 +3699,433 @@ _cached_golden_version = None
     Input("recalc-lock-store", "data"),
     Input("analysis-complete-trigger", "data")  # 🔧 NEW: Trigger UI refresh after recalculation completes
 )
+# ============================================================================
+# UI RENDERING FUNCTIONS (Pure Presentation Layer)
+# These functions take processed data and return Dash layout components only.
+# They do NOT perform calculations, filtering, or business logic decisions.
+# ============================================================================
+
+def render_task_table_row(t):
+    """
+    Render a single task object as an HTML table row.
+    Input: DownloadTask object with all fields populated
+    Output: html.Tr component with formatted cells
+    """
+    # Format display values using extracted UI helpers
+    direction_display = t.signal_direction if t.signal_direction else "-"
+    signal_time_display = fmt_time_ui(t.signal_time) if t.signal_time else "-"
+    first_event_display = fmt_time_ui(t.first_event_time)
+    pin_display = "Yes" if t.first_event_is_pin else "No" if t.first_event_time else "-"
+    price_change_display = f"{t.price_change_pct:.2f}%" if t.price_change_pct is not None else "-"
+    reached_display = "Yes" if t.reached_level else "No"
+    reversed_display = "Yes" if t.reversed_direction else "No"
+    hit_1_display = "Yes" if t.hit_1 else "No"
+    hit_1_5_display = "Yes" if t.hit_1_5 else "No"
+    hit_2_display = "Yes" if t.hit_2 else "No"
+    
+    strategy_display = t.strategy_log_summary if t.strategy_log_summary else '-'
+    strategy_conf = t.strategy_confidence if t.strategy_confidence else 0
+    confidence_display = f"{strategy_conf:.1f}%" if strategy_conf else "-"
+    
+    # Count impulses
+    impulse_count = sum(1 for sig in t.strategy_signals if sig.get('type') == 'impulse')
+    impulse_display = str(impulse_count)
+    
+    # Format log display based on hide_logs setting
+    if t.hide_logs:
+        log_display = html.Span("Logs are hidden", style={"color": "#888", "fontStyle": "italic", "fontSize": "12px"})
+    else:
+        log_text = "\n".join(t.log) if t.log else "No logs yet..."
+        log_display = html.Div(
+            log_text,
+            style={
+                "width": "100%", 
+                "maxHeight": "100px", 
+                "minHeight": "50px",
+                "fontFamily": "monospace", 
+                "fontSize": "11px", 
+                "overflowY": "auto",
+                "whiteSpace": "pre-wrap",
+                "wordWrap": "break-word",
+                "padding": "4px",
+                "border": "1px solid #ddd",
+                "borderRadius": "3px",
+                "backgroundColor": "#fafafa"
+            }
+        )
+        
+    # Build action buttons
+    task_id_str = str(t.task_id)
+    is_completed = t.status == "completed"
+    btn_disabled = "not-allowed" if not is_completed else "pointer"
+    btn_opacity = "0.6" if not is_completed else "1"
+    
+    stop_btn = html.Div("Stop", id=f"btn-stop-{task_id_str}",
+        **{"data-action": "stop", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#ffcccc", 
+               "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"},
+        className="interactive-button")
+    
+    pause_label = "Resume" if t.paused else "Pause"
+    pause_bg = "#fff3cd" if t.paused else "#d1ecf1"
+    pause_btn = html.Div(pause_label, id=f"btn-pause-{task_id_str}",
+        **{"data-action": "pause", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "4px 8px", "backgroundColor": pause_bg, 
+               "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"},
+        className="interactive-button")
+    
+    chart_btn = html.Div("Chart", id=f"btn-chart-{task_id_str}",
+        **{"data-action": "chart", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
+               "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
+               "fontSize": "11px", "opacity": btn_opacity},
+        className="interactive-button")
+    
+    details_btn = html.Div("Details", id=f"btn-details-{task_id_str}",
+        **{"data-action": "details", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
+               "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
+               "fontSize": "11px", "opacity": btn_opacity},
+        className="interactive-button")
+    
+    impulse_has_data = is_completed and impulse_count > 0
+    impulse_btn = html.Div("Impulse", id=f"btn-impulse-{task_id_str}",
+        **{"data-action": "impulse", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if impulse_has_data else "#e9ecef", 
+               "borderRadius": "3px", "cursor": "pointer" if impulse_has_data else "not-allowed", 
+               "display": "inline-block", "fontSize": "11px", 
+               "opacity": "1" if impulse_has_data else "0.6"},
+        className="interactive-button")
+    
+    rerun_strat_btn = html.Div("Re‑run Strategy", id=f"btn-rerun-strat-{task_id_str}",
+        **{"data-action": "rerun-strat", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "3px 6px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
+               "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
+               "fontSize": "9px", "opacity": btn_opacity},
+        className="interactive-button")
+    
+    rerun_impulse_btn = html.Div("Re‑run Impulse", id=f"btn-rerun-impulse-{task_id_str}",
+        **{"data-action": "rerun-impulse", "data-task-id": task_id_str},
+        style={"margin": "2px", "padding": "3px 6px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
+               "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
+               "fontSize": "9px", "opacity": btn_opacity},
+        className="interactive-button")
+    
+    # TV Button
+    symbol = t.symbols[0] if t.symbols else ""
+    tv_url = f"https://www.tradingview.com/chart/?symbol=BYBIT:{symbol}&interval={t.timeframe}"
+    tv_btn = html.A(
+        html.Div("TV", style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#e7f3ff", 
+                              "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"}),
+        href=tv_url, target="_blank", title="Open TradingView Chart"
+    )
+
+    button_cell = html.Div([stop_btn, pause_btn, chart_btn, details_btn, impulse_btn, rerun_strat_btn, rerun_impulse_btn, tv_btn])
+
+    # Build and return table row
+    return html.Tr([
+        html.Td(task_id_str[:8], style={"minWidth": "80px"}),
+        html.Td(t.status, style={"minWidth": "80px"}),
+        html.Td(f"{t.progress:.1f}%", style={"minWidth": "70px"}),
+        html.Td(", ".join(t.symbols), style={"minWidth": "100px"}),
+        html.Td(t.mode, style={"minWidth": "70px"}),
+        html.Td(direction_display, style={"minWidth": "80px"}),
+        html.Td(signal_time_display, style={"minWidth": "120px"}),
+        html.Td(first_event_display, style={"minWidth": "120px"}),
+        html.Td(pin_display, style={"minWidth": "60px"}),
+        html.Td(price_change_display, style={"minWidth": "80px"}),
+        html.Td(reached_display, style={"minWidth": "70px"}),
+        html.Td(reversed_display, style={"minWidth": "70px"}),
+        html.Td(hit_1_display, style={"minWidth": "50px"}),
+        html.Td(hit_1_5_display, style={"minWidth": "60px"}),
+        html.Td(hit_2_display, style={"minWidth": "50px"}),
+        html.Td("Yes" if t.first_hit_1_expected else "No", style={"minWidth": "50px"}),
+        html.Td(fmt_time_ui(t.first_hit_1_expected_time), style={"minWidth": "140px"}),
+        html.Td("Yes" if t.first_hit_1_5_expected else "No", style={"minWidth": "60px"}),
+        html.Td(fmt_time_ui(t.first_hit_1_5_expected_time), style={"minWidth": "140px"}),
+        html.Td("Yes" if t.first_hit_2_expected else "No", style={"minWidth": "50px"}),
+        html.Td(fmt_time_ui(t.first_hit_2_expected_time), style={"minWidth": "140px"}),
+        html.Td("Yes" if t.first_hit_1_opposite else "No", style={"minWidth": "50px"}),
+        html.Td(fmt_time_ui(t.first_hit_1_opposite_time), style={"minWidth": "140px"}),
+        html.Td("Yes" if t.first_hit_1_5_opposite else "No", style={"minWidth": "60px"}),
+        html.Td(fmt_time_ui(t.first_hit_1_5_opposite_time), style={"minWidth": "140px"}),
+        html.Td("Yes" if t.first_hit_2_opposite else "No", style={"minWidth": "50px"}),
+        html.Td(fmt_time_ui(t.first_hit_2_opposite_time), style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.max_adverse_move_pct), style={"minWidth": "100px"}, className="strike-through" if not t.reached_level else ""),
+        html.Td(fmt_time_ui(t.max_adverse_time), style={"minWidth": "140px"}, className="strike-through" if not t.reached_level else ""),
+        html.Td(fmt_dd_ui(t.max_expected_move_pct), style={"minWidth": "100px"}, className="strike-through" if not t.reached_level else ""),
+        html.Td(fmt_time_ui(t.max_expected_time), style={"minWidth": "140px"}, className="strike-through" if not t.reached_level else ""),
+        html.Td("Not returned" if not t.returned_to_signal else fmt_dd_ui(t.max_adverse_before_return_pct), style={"minWidth": "140px"}),
+        html.Td(fmt_time_ui(t.max_adverse_before_return_time) if t.returned_to_signal else "-", style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.max_adverse_sgnl_pct), style={"minWidth": "100px"}),
+        html.Td(fmt_time_ui(t.max_adverse_sgnl_time), style={"minWidth": "140px"}),
+        html.Td("Not returned" if not t.returned_to_sgnl else fmt_dd_ui(t.max_adverse_before_return_sgnl_pct), style={"minWidth": "140px"}),
+        html.Td(fmt_time_ui(t.max_adverse_before_return_sgnl_time) if t.returned_to_sgnl else "-", style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.max_expected_sgnl_pct), style={"minWidth": "100px"}),
+        html.Td(fmt_time_ui(t.max_expected_sgnl_time), style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.drawdown_before_level), style={"minWidth": "80px"}),
+        html.Td(fmt_time_ui(t.drawdown_before_level_time), style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.drawdown_before_1pct), style={"minWidth": "80px"}),
+        html.Td(fmt_time_ui(t.drawdown_before_1pct_time), style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.drawdown_before_1_5pct), style={"minWidth": "80px"}),
+        html.Td(fmt_time_ui(t.drawdown_before_1_5pct_time), style={"minWidth": "140px"}),
+        html.Td(fmt_dd_ui(t.drawdown_before_2pct), style={"minWidth": "80px"}),
+        html.Td(fmt_time_ui(t.drawdown_before_2pct_time), style={"minWidth": "140px"}),
+        html.Td(strategy_display, style={"minWidth": "120px"}),
+        html.Td(confidence_display, style={"minWidth": "80px"}),
+        html.Td(impulse_display, style={"minWidth": "80px"}),
+        html.Td(log_display, style={"minWidth": "200px"}),
+        html.Td(button_cell, style={"minWidth": "180px"})
+    ])
+
+
+def render_task_table_header():
+    """
+    Render the table header with all column titles.
+    Output: html.Thead component with sticky positioning
+    """
+    return html.Thead(html.Tr([
+        html.Th("ID", style={"minWidth": "80px"}),
+        html.Th("Status", style={"minWidth": "80px"}),
+        html.Th("Progress", style={"minWidth": "70px"}),
+        html.Th("Symbols", style={"minWidth": "100px"}),
+        html.Th("Mode", style={"minWidth": "70px"}),
+        html.Th("Direction", style={"minWidth": "80px"}),
+        html.Th("Signal Time", style={"minWidth": "120px"}),
+        html.Th("First Event", style={"minWidth": "120px"}),
+        html.Th("Pin?", style={"minWidth": "60px"}),
+        html.Th("Price Δ% (sgnl-lvl)", style={"minWidth": "80px"}),
+        html.Th("Reached", style={"minWidth": "70px"}),
+        html.Th("Reversed", style={"minWidth": "70px"}),
+        html.Th("Hit 1% (lvl-fwd.dir)", style={"minWidth": "50px"}),
+        html.Th("Hit 1.5% (lvl-fwd.dir)", style={"minWidth": "60px"}),
+        html.Th("Hit 2% (lvl-fwd.dir)", style={"minWidth": "50px"}),
+        html.Th("1st 1% Exp", style={"minWidth": "50px"}),
+        html.Th("Time 1% Exp", style={"minWidth": "140px"}),
+        html.Th("1st 1.5% Exp", style={"minWidth": "60px"}),
+        html.Th("Time 1.5% Exp", style={"minWidth": "140px"}),
+        html.Th("1st 2% Exp", style={"minWidth": "50px"}),
+        html.Th("Time 2% Exp", style={"minWidth": "140px"}),
+        html.Th("1st 1% Opp", style={"minWidth": "50px"}),
+        html.Th("Time 1% Opp", style={"minWidth": "140px"}),
+        html.Th("1st 1.5% Opp", style={"minWidth": "60px"}),
+        html.Th("Time 1.5% Opp", style={"minWidth": "140px"}),
+        html.Th("1st 2% Opp", style={"minWidth": "50px"}),
+        html.Th("Time 2% Opp", style={"minWidth": "140px"}),
+        html.Th("Max Adv %(lvl)", style={"minWidth": "100px"}),
+        html.Th("Max Adv T(lvl)", style={"minWidth": "140px"}),
+        html.Th("Max Exp %(lvl)", style={"minWidth": "100px"}),
+        html.Th("Max Exp T(lvl)", style={"minWidth": "140px"}),
+        html.Th("Max Adv %(sgnl)", style={"minWidth": "100px"}),
+        html.Th("Max Adv T(sgnl)", style={"minWidth": "140px"}),
+        html.Th("Max Exp %(sgnl)", style={"minWidth": "100px"}),
+        html.Th("Max Exp T(sgnl)", style={"minWidth": "140px"}),           
+        html.Th("Max Adv %(bef ret lvl)", style={"minWidth": "140px"}),
+        html.Th("Time (bef ret lvl)", style={"minWidth": "140px"}),
+        html.Th("Max Adv %(bef ret sgnl)", style={"minWidth": "140px"}),
+        html.Th("Time (bef ret sgnl)", style={"minWidth": "140px"}),
+        html.Th("DD% (Lvl)", style={"minWidth": "80px"}),
+        html.Th("DD Time (Lvl)", style={"minWidth": "140px"}),
+        html.Th("DD% (1%)", style={"minWidth": "80px"}),
+        html.Th("DD Time (1%)", style={"minWidth": "140px"}),
+        html.Th("DD% (1.5%)", style={"minWidth": "80px"}),
+        html.Th("DD Time (1.5%)", style={"minWidth": "140px"}),
+        html.Th("DD% (2%)", style={"minWidth": "80px"}),
+        html.Th("DD Time (2%)", style={"minWidth": "140px"}),
+        html.Th("Strategy", style={"minWidth": "120px"}),
+        html.Th("Confidence", style={"minWidth": "80px"}),
+        html.Th("Impulse #", style={"minWidth": "80px"}),
+        html.Th("Log", style={"minWidth": "200px"}),
+        html.Th("Actions", style={"minWidth": "180px"})
+    ]), style={'position': 'sticky', 'top': 0, 'backgroundColor': '#f0f0f0', 'zIndex': 10})
+
+
+def render_pagination_nav(current_page, total_pages):
+    """
+    Render pagination navigation buttons.
+    Input: Current page number (0-indexed), total pages count
+    Output: html.Div with navigation buttons
+    """
+    nav_buttons = []
+    nav_buttons.append(html.Button("<< Prev", id={"type":"page-nav","index":"prev"}, disabled=(current_page==0), style={"margin":"2px"}))
+    for p in range(total_pages):
+        btn_style = {"margin":"2px", "padding":"2px 6px", "fontWeight":"bold" if p==current_page else "normal"}
+        nav_buttons.append(html.Button(str(p+1), id={"type":"page-nav","index":p}, style=btn_style))
+    nav_buttons.append(html.Button("Next >>", id={"type":"page-nav","index":"next"}, disabled=(current_page==total_pages-1), style={"margin":"2px"}))
+    return html.Div(nav_buttons, style={"display":"flex", "alignItems":"center", "marginBottom":"8px", "justifyContent":"center"})
+
+
+def render_basic_stats_table(completed_count, total_tasks, avg_adv, avg_dd):
+    """
+    Render basic statistics table (completion rate, averages).
+    Input: Pre-calculated statistics
+    Output: html.Table with basic stats
+    """
+    stats_rows = [
+        html.Tr([html.Td("✅ Task Completed (Total)"), html.Td(str(completed_count))]),
+        html.Tr([html.Td("📦 Total Tasks"), html.Td(str(total_tasks))]),
+        html.Tr([html.Td("📉 Avg Max Adverse (All)"), html.Td(fmt_dd_ui(avg_adv))]),
+        html.Tr([html.Td("📉 Avg Drawdown Lvl (All)"), html.Td(fmt_dd_ui(avg_dd))])
+    ]
+    return html.Table([html.Tbody(stats_rows)], style={"border": "1px solid #ccc", "padding": "5px", "fontSize": "13px", "backgroundColor": "#f9f9f9"})
+
+
+def render_signal_stats_table(tasks):
+    """
+    Render detailed signal performance statistics table.
+    Input: Full list of task objects (for iteration)
+    Output: html.Table with comprehensive signal stats
+    Note: This function DOES iterate and calculate stats from raw task data.
+          This is intentional as it's a calculation function, not pure rendering.
+          In future phases, this calculation logic will be extracted separately.
+    """
+    total_tasks = len(tasks)
+    reached_level_cnt = sum(1 for t in tasks if t.reached_level)
+    reversed_dir_cnt = sum(1 for t in tasks if t.reversed_direction)
+    hit_1_cnt = sum(1 for t in tasks if t.reached_level and t.hit_1)
+    hit_1_5_cnt = sum(1 for t in tasks if t.reached_level and t.hit_1_5)
+    hit_2_cnt = sum(1 for t in tasks if t.reached_level and t.hit_2)
+    
+    def fmt_stat(stat_count, total):
+        if total == 0: return "0 / 0 (0.0%)"
+        return f"{stat_count} / {total} ({(stat_count/total)*100:.1f}%)"
+
+    # ----- Max Adverse Distribution Stats (compact format) -----
+    def get_adverse_range_ui(pct):
+        if pct is None or (isinstance(pct, float) and pd.isna(pct)):
+            return None
+        if 0 <= pct < 0.5: return "0-0.5%"
+        elif 0.5 <= pct < 1: return "0.5-1%"
+        elif 1 <= pct < 2: return "1-2%"
+        elif 2 <= pct < 3: return "2-3%"
+        elif 3 <= pct < 4: return "3-4%"
+        elif 4 <= pct < 5: return "4-5%"
+        elif 5 <= pct < 10: return "5-10%"
+        elif 10 <= pct < 20: return "10-20%"
+        elif 20 <= pct < 30: return "20-30%"
+        elif pct >= 30: return ">30%"
+        return None
+
+    # Count tasks in each adverse range (only for reached_level tasks)
+    adverse_counts = {}
+    for t in tasks:
+        adv = t.max_adverse_move_pct
+        if t.reached_level and adv is not None and not (isinstance(adv, float) and pd.isna(adv)):
+            range_key = get_adverse_range_ui(adv)
+            if range_key:
+                adverse_counts[range_key] = adverse_counts.get(range_key, 0) + 1
+
+    # Format as two compact rows (5 ranges each) to save vertical space
+    ranges = ["0-0.5%", "0.5-1%", "1-2%", "2-3%", "3-4%", "4-5%", "5-10%", "10-20%", "20-30%", ">30%"]
+    row1_adv = " | ".join([f"{r}:{adverse_counts.get(r,0)}" for r in ranges[:5]])
+    row2_adv = " | ".join([f"{r}:{adverse_counts.get(r,0)}" for r in ranges[5:]])
+
+    # Calculate cumulative totals for Max Adverse
+    adv_05_plus_total = 0
+    adv_4_plus_total = 0
+    for t in tasks:
+        adv = t.max_adverse_move_pct
+        if t.reached_level and adv is not None and not (isinstance(adv, float) and pd.isna(adv)):
+            if adv >= 0.5:
+                adv_05_plus_total += 1
+            if adv >= 4.0:
+                adv_4_plus_total += 1
+
+    # Calculate distribution & cumulative totals for Max Expected
+    exp_counts = {}
+    exp_05_plus_total = 0
+    exp_4_plus_total = 0
+    for t in tasks:
+        exp = t.max_expected_move_pct
+        if t.reached_level and exp is not None and not (isinstance(exp, float) and pd.isna(exp)):
+            range_key = get_adverse_range_ui(exp)
+            if range_key:
+                exp_counts[range_key] = exp_counts.get(range_key, 0) + 1
+            if exp >= 0.5:
+                exp_05_plus_total += 1
+            if exp >= 4.0:
+                exp_4_plus_total += 1
+                
+    row1_exp = " | ".join([f"{r}:{exp_counts.get(r,0)}" for r in ranges[:5]])
+    row2_exp = " | ".join([f"{r}:{exp_counts.get(r,0)}" for r in ranges[5:]])
+
+    # Define uniform style for all cells in the summary table
+    td_style = {"fontSize": "13px", "fontWeight": "normal", "padding": "2px 5px"}
+    
+    # Calculate (sgnl) statistics for Adverse & Expected
+    adv_sgnl_counts = {}; exp_sgnl_counts = {}
+    adv_sgnl_05 = 0; adv_sgnl_4 = 0; exp_sgnl_05 = 0; exp_sgnl_4 = 0
+    for t in tasks:
+        adv_s = t.max_adverse_sgnl_pct
+        if adv_s is not None and not (isinstance(adv_s, float) and pd.isna(adv_s)):
+            r = get_adverse_range_ui(adv_s)
+            if r: adv_sgnl_counts[r] = adv_sgnl_counts.get(r, 0) + 1
+            if adv_s >= 0.5: adv_sgnl_05 += 1
+            if adv_s >= 4.0: adv_sgnl_4 += 1
+        exp_s = t.max_expected_sgnl_pct
+        if exp_s is not None and not (isinstance(exp_s, float) and pd.isna(exp_s)):
+            r = get_adverse_range_ui(exp_s)
+            if r: exp_sgnl_counts[r] = exp_sgnl_counts.get(r, 0) + 1
+            if exp_s >= 0.5: exp_sgnl_05 += 1
+            if exp_s >= 4.0: exp_sgnl_4 += 1
+            
+    row1_adv_s = " | ".join([f"{r}:{adv_sgnl_counts.get(r,0)}" for r in ranges[:5]])
+    row2_adv_s = " | ".join([f"{r}:{adv_sgnl_counts.get(r,0)}" for r in ranges[5:]])
+    row1_exp_s = " | ".join([f"{r}:{exp_sgnl_counts.get(r,0)}" for r in ranges[:5]])
+    row2_exp_s = " | ".join([f"{r}:{exp_sgnl_counts.get(r,0)}" for r in ranges[5:]])
+    
+    # Delta Price (sgnl to lvl) Distribution
+    delta_counts = {k: 0 for k in ranges}
+    delta_05_plus_total = 0
+    delta_4_plus_total = 0
+    for t in tasks:
+        dp = t.price_change_pct
+        if dp is not None and not (isinstance(dp, float) and pd.isna(dp)):
+            val = abs(dp)
+            r = get_adverse_range_ui(val)
+            if r:
+                delta_counts[r] += 1
+            if val >= 0.5: delta_05_plus_total += 1
+            if val >= 4.0: delta_4_plus_total += 1
+
+    row1_delta = " | ".join([f"{r}:{delta_counts[r]}" for r in ranges[:5]])
+    row2_delta = " | ".join([f"{r}:{delta_counts[r]}" for r in ranges[5:]])
+
+    signal_stats_rows = [
+        html.Tr([html.Td("Reached Level", style=td_style), html.Td(fmt_stat(reached_level_cnt, total_tasks), style=td_style)]),
+        html.Tr([html.Td("Reversed Direction", style=td_style), html.Td(fmt_stat(reversed_dir_cnt, total_tasks), style=td_style)]),
+        html.Tr([html.Td("Hit 1% (from level)", style=td_style), html.Td(fmt_stat(hit_1_cnt, total_tasks), style=td_style)]),
+        html.Tr([html.Td("Hit 1.5% (from level)", style=td_style), html.Td(fmt_stat(hit_1_5_cnt, total_tasks), style=td_style)]),
+        html.Tr([html.Td("Hit 2% (from level)", style=td_style), html.Td(fmt_stat(hit_2_cnt, total_tasks), style=td_style)]),
+        # Max Adverse (lvl) Rows
+        html.Tr([html.Td("Max Adv 0-4% (lvl)", style=td_style), html.Td(row1_adv, style=td_style)]),
+        html.Tr([html.Td("Max Adv 4%+ (lvl)", style=td_style), html.Td(row2_adv, style=td_style)]),
+        html.Tr([html.Td("Max Adv 0.5%+ Total (lvl)", style=td_style), html.Td(str(adv_05_plus_total), style=td_style)]),
+        html.Tr([html.Td("Max Adv 4%+ Total (lvl)", style=td_style), html.Td(str(adv_4_plus_total), style=td_style)]),
+        # Max Expected (lvl) Rows
+        html.Tr([html.Td("Max Exp 0-4% (lvl)", style=td_style), html.Td(row1_exp, style=td_style)]),
+        html.Tr([html.Td("Max Exp 4%+ (lvl)", style=td_style), html.Td(row2_exp, style=td_style)]),
+        html.Tr([html.Td("Max Exp 0.5%+ Total (lvl)", style=td_style), html.Td(str(exp_05_plus_total), style=td_style)]),
+        html.Tr([html.Td("Max Exp 4%+ Total (lvl)", style=td_style), html.Td(str(exp_4_plus_total), style=td_style)]),
+        # Max Adverse (sgnl) Rows
+        html.Tr([html.Td("Max Adv 0-4% (sgnl)", style=td_style), html.Td(row1_adv_s, style=td_style)]),
+        html.Tr([html.Td("Max Adv 4%+ (sgnl)", style=td_style), html.Td(row2_adv_s, style=td_style)]),
+        html.Tr([html.Td("Max Adv 0.5%+ Total (sgnl)", style=td_style), html.Td(str(adv_sgnl_05), style=td_style)]),
+        html.Tr([html.Td("Max Adv 4%+ Total (sgnl)", style=td_style), html.Td(str(adv_sgnl_4), style=td_style)]),
+        # Max Expected (sgnl) Rows
+        html.Tr([html.Td("Max Exp 0-4% (sgnl)", style=td_style), html.Td(row1_exp_s, style=td_style)]),
+        html.Tr([html.Td("Max Exp 4%+ (sgnl)", style=td_style), html.Td(row2_exp_s, style=td_style)]),
+        html.Tr([html.Td("Max Exp 0.5%+ Total (sgnl)", style=td_style), html.Td(str(exp_sgnl_05), style=td_style)]),
+        html.Tr([html.Td("Max Exp 4%+ Total (sgnl)", style=td_style), html.Td(str(exp_sgnl_4), style=td_style)]),
+        # Delta Price Rows
+        html.Tr([html.Td("Delta Price 0-4%", style=td_style), html.Td(row1_delta, style=td_style)]),
+        html.Tr([html.Td("Delta Price 4%+", style=td_style), html.Td(row2_delta, style=td_style)]),
+        html.Tr([html.Td("Delta Price 0.5%+ Total", style=td_style), html.Td(str(delta_05_plus_total), style=td_style)]),
+        html.Tr([html.Td("Delta Price 4%+ Total", style=td_style), html.Td(str(delta_4_plus_total), style=td_style)]),
+    ]
+    return html.Table([html.Tbody(signal_stats_rows)], style={"border": "1px solid #4a90e2", "padding": "5px", "marginTop": "10px", "backgroundColor": "#f0f7ff"})
+
+
 def update_task_table_only(current_page, version, lock_state, analysis_trigger):
     """Render task table ONLY. Uses aggressive caching to skip HTML generation on page changes."""
     global golden_task_store_data, golden_store_version, _page_html_cache, _cached_golden_version, cached_signal_stats_html, cached_small_stats_data, stats_cache_version
@@ -3728,298 +4230,22 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
     update_task_table_only._last_golden_version = current_golden_version
     update_task_table_only._last_page = current_page
     
-    # Pre-calculate helper functions ONCE - OPTIMIZED with native datetime
-    from datetime import datetime, timezone
-    
-    def fmt_time(ts):
-        """⚡ ULTRA-FAST timestamp formatting - NO pandas calls"""
-        if ts is None: return "-"
-        try:
-            if isinstance(ts, (float, np.floating)) and pd.isna(ts): return "-"
-            if isinstance(ts, (datetime, pd.Timestamp)):
-                return ts.strftime("%Y-%m-%d %H:%M")
-            if isinstance(ts, str):
-                # ⚡ FAST PATH: Handle ISO-8601 strings directly (85x faster than pandas)
-                ts_clean = ts.strip()
-                if ts_clean.endswith('Z'):
-                    ts_clean = ts_clean[:-1]
-                if 'T' in ts_clean:
-                    # ISO format: 2024-01-15T10:30:45.123
-                    if '.' in ts_clean:
-                        dt = datetime.strptime(ts_clean.split('.')[0], "%Y-%m-%dT%H:%M:%S")
-                    else:
-                        dt = datetime.strptime(ts_clean, "%Y-%m-%dT%H:%M:%S")
-                    return dt.strftime("%Y-%m-%d %H:%M")
-                # Try numeric string
-                try:
-                    ts_num = float(ts_clean)
-                    return datetime.fromtimestamp(ts_num / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-                except ValueError:
-                    pass
-            # Numeric timestamp (milliseconds)
-            if isinstance(ts, (int, float)):
-                return datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-        except Exception:
-            return "-"
-        # Fallback to pandas (slow path - should rarely happen)
-        try:
-            return pd.to_datetime(ts).strftime("%Y-%m-%d %H:%M")
-        except Exception:
-            return "-"
-    
-    def fmt_dd(val):
-        if val is None: return "-"
-        if isinstance(val, (float, np.floating)) and pd.isna(val): return "-"
-        try:
-            return f"{float(val):.2f}%"
-        except Exception:
-            return "-"
-    
     timer.check("Step 3: Helper Functions Setup")
     
-    # Generate rows for visible tasks ONLY (300 max)
+    # Generate rows for visible tasks ONLY (300 max) using extracted UI function
     print(f"[TRACE] 🚀 Starting row generation for {len(visible_tasks)} tasks...")
-    rows = []
-    row_count = 0
     t_row_start = time.time()
-    
-    for t in visible_tasks:
-        row_count += 1
-        # ⚡ OPTIMIZATION: Direct attribute access instead of getattr where possible
-        direction_display = t.signal_direction if t.signal_direction else "-"
-        # ⚡ CRITICAL OPTIMIZATION: Use fmt_time helper (native datetime) instead of pd.to_datetime
-        signal_time_display = fmt_time(t.signal_time) if t.signal_time else "-"
-        first_event_display = fmt_time(t.first_event_time)
-        pin_display = "Yes" if t.first_event_is_pin else "No" if t.first_event_time else "-"
-        price_change_display = f"{t.price_change_pct:.2f}%" if t.price_change_pct is not None else "-"
-        reached_display = "Yes" if t.reached_level else "No"
-        reversed_display = "Yes" if t.reversed_direction else "No"
-        hit_1_display = "Yes" if t.hit_1 else "No"
-        hit_1_5_display = "Yes" if t.hit_1_5 else "No"
-        hit_2_display = "Yes" if t.hit_2 else "No"
-        
-        strategy_display = t.strategy_log_summary if t.strategy_log_summary else '-'
-        strategy_conf = t.strategy_confidence if t.strategy_confidence else 0
-        confidence_display = f"{strategy_conf:.1f}%" if strategy_conf else "-"
-        
-        # ⚡ OPTIMIZATION: Count impulses once and cache
-        impulse_count = sum(1 for sig in t.strategy_signals if sig.get('type') == 'impulse')
-        impulse_display = str(impulse_count)
-        
-        # ✅ LOGIC: Respect the hide_logs checkbox setting per task
-        if t.hide_logs:
-            log_display = html.Span("Logs are hidden", style={"color": "#888", "fontStyle": "italic", "fontSize": "12px"})
-        else:
-            # 🔧 PERFORMANCE: Replace heavy dcc.Textarea with lightweight html.Div
-            log_text = "\n".join(t.log) if t.log else "No logs yet..."
-            log_display = html.Div(
-                log_text,
-                style={
-                    "width": "100%", 
-                    "maxHeight": "100px", 
-                    "minHeight": "50px",
-                    "fontFamily": "monospace", 
-                    "fontSize": "11px", 
-                    "overflowY": "auto",
-                    "whiteSpace": "pre-wrap",
-                    "wordWrap": "break-word",
-                    "padding": "4px",
-                    "border": "1px solid #ddd",
-                    "borderRadius": "3px",
-                    "backgroundColor": "#fafafa"
-                }
-            )
-            
-        # 🔧 PERFORMANCE: Build buttons with minimal operations
-        task_id_str = str(t.task_id)
-        is_completed = t.status == "completed"
-        btn_disabled = "not-allowed" if not is_completed else "pointer"
-        btn_opacity = "0.6" if not is_completed else "1"
-        
-        stop_btn = html.Div("Stop", id=f"btn-stop-{task_id_str}",
-            **{"data-action": "stop", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#ffcccc", 
-                   "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"},
-            className="interactive-button")
-        
-        pause_label = "Resume" if t.paused else "Pause"
-        pause_bg = "#fff3cd" if t.paused else "#d1ecf1"
-        pause_btn = html.Div(pause_label, id=f"btn-pause-{task_id_str}",
-            **{"data-action": "pause", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": pause_bg, 
-                   "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"},
-            className="interactive-button")
-        
-        chart_btn = html.Div("Chart", id=f"btn-chart-{task_id_str}",
-            **{"data-action": "chart", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
-                   "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
-                   "fontSize": "11px", "opacity": btn_opacity},
-            className="interactive-button")
-        
-        details_btn = html.Div("Details", id=f"btn-details-{task_id_str}",
-            **{"data-action": "details", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
-                   "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
-                   "fontSize": "11px", "opacity": btn_opacity},
-            className="interactive-button")
-        
-        impulse_has_data = is_completed and impulse_count > 0
-        impulse_btn = html.Div("Impulse", id=f"btn-impulse-{task_id_str}",
-            **{"data-action": "impulse", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if impulse_has_data else "#e9ecef", 
-                   "borderRadius": "3px", "cursor": "pointer" if impulse_has_data else "not-allowed", 
-                   "display": "inline-block", "fontSize": "11px", 
-                   "opacity": "1" if impulse_has_data else "0.6"},
-            className="interactive-button")
-        
-        rerun_strat_btn = html.Div("Re‑run Strategy", id=f"btn-rerun-strat-{task_id_str}",
-            **{"data-action": "rerun-strat", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "3px 6px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
-                   "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
-                   "fontSize": "9px", "opacity": btn_opacity},
-            className="interactive-button")
-        
-        rerun_impulse_btn = html.Div("Re‑run Impulse", id=f"btn-rerun-impulse-{task_id_str}",
-            **{"data-action": "rerun-impulse", "data-task-id": task_id_str},
-            style={"margin": "2px", "padding": "3px 6px", "backgroundColor": "#d4edda" if is_completed else "#e9ecef", 
-                   "borderRadius": "3px", "cursor": btn_disabled, "display": "inline-block", 
-                   "fontSize": "9px", "opacity": btn_opacity},
-            className="interactive-button")
-        
-        # 📺 TV Button
-        symbol = t.symbols[0] if t.symbols else ""
-        tv_url = f"https://www.tradingview.com/chart/?symbol=BYBIT:{symbol}&interval={t.timeframe}"
-        tv_btn = html.A(
-            html.Div("TV", style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#e7f3ff", 
-                                  "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"}),
-            href=tv_url, target="_blank", title="Open TradingView Chart"
-        )
-
-        button_cell = html.Div([stop_btn, pause_btn, chart_btn, details_btn, impulse_btn, rerun_strat_btn, rerun_impulse_btn, tv_btn])
-
-        # ⚡ OPTIMIZATION: Use cached attribute values
-        rows.append(html.Tr([
-            html.Td(task_id_str[:8], style={"minWidth": "80px"}),
-            html.Td(t.status, style={"minWidth": "80px"}),
-            html.Td(f"{t.progress:.1f}%", style={"minWidth": "70px"}),
-            html.Td(", ".join(t.symbols), style={"minWidth": "100px"}),
-            html.Td(t.mode, style={"minWidth": "70px"}),
-            html.Td(direction_display, style={"minWidth": "80px"}),
-            html.Td(signal_time_display, style={"minWidth": "120px"}),
-            html.Td(first_event_display, style={"minWidth": "120px"}),
-            html.Td(pin_display, style={"minWidth": "60px"}),
-            html.Td(price_change_display, style={"minWidth": "80px"}),
-            html.Td(reached_display, style={"minWidth": "70px"}),
-            html.Td(reversed_display, style={"minWidth": "70px"}),
-            html.Td(hit_1_display, style={"minWidth": "50px"}),
-            html.Td(hit_1_5_display, style={"minWidth": "60px"}),
-            html.Td(hit_2_display, style={"minWidth": "50px"}),
-            html.Td("Yes" if t.first_hit_1_expected else "No", style={"minWidth": "50px"}),
-            html.Td(fmt_time(t.first_hit_1_expected_time), style={"minWidth": "140px"}),
-            html.Td("Yes" if t.first_hit_1_5_expected else "No", style={"minWidth": "60px"}),
-            html.Td(fmt_time(t.first_hit_1_5_expected_time), style={"minWidth": "140px"}),
-            html.Td("Yes" if t.first_hit_2_expected else "No", style={"minWidth": "50px"}),
-            html.Td(fmt_time(t.first_hit_2_expected_time), style={"minWidth": "140px"}),
-            html.Td("Yes" if t.first_hit_1_opposite else "No", style={"minWidth": "50px"}),
-            html.Td(fmt_time(t.first_hit_1_opposite_time), style={"minWidth": "140px"}),
-            html.Td("Yes" if t.first_hit_1_5_opposite else "No", style={"minWidth": "60px"}),
-            html.Td(fmt_time(t.first_hit_1_5_opposite_time), style={"minWidth": "140px"}),
-            html.Td("Yes" if t.first_hit_2_opposite else "No", style={"minWidth": "50px"}),
-            html.Td(fmt_time(t.first_hit_2_opposite_time), style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.max_adverse_move_pct), style={"minWidth": "100px"}, className="strike-through" if not t.reached_level else ""),
-            html.Td(fmt_time(t.max_adverse_time), style={"minWidth": "140px"}, className="strike-through" if not t.reached_level else ""),
-            html.Td(fmt_dd(t.max_expected_move_pct), style={"minWidth": "100px"}, className="strike-through" if not t.reached_level else ""),
-            html.Td(fmt_time(t.max_expected_time), style={"minWidth": "140px"}, className="strike-through" if not t.reached_level else ""),
-            html.Td("Not returned" if not t.returned_to_signal else fmt_dd(t.max_adverse_before_return_pct), style={"minWidth": "140px"}),
-            html.Td(fmt_time(t.max_adverse_before_return_time) if t.returned_to_signal else "-", style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.max_adverse_sgnl_pct), style={"minWidth": "100px"}),
-            html.Td(fmt_time(t.max_adverse_sgnl_time), style={"minWidth": "140px"}),
-            html.Td("Not returned" if not t.returned_to_sgnl else fmt_dd(t.max_adverse_before_return_sgnl_pct), style={"minWidth": "140px"}),
-            html.Td(fmt_time(t.max_adverse_before_return_sgnl_time) if t.returned_to_sgnl else "-", style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.max_expected_sgnl_pct), style={"minWidth": "100px"}),
-            html.Td(fmt_time(t.max_expected_sgnl_time), style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.drawdown_before_level), style={"minWidth": "80px"}),
-            html.Td(fmt_time(t.drawdown_before_level_time), style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.drawdown_before_1pct), style={"minWidth": "80px"}),
-            html.Td(fmt_time(t.drawdown_before_1pct_time), style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.drawdown_before_1_5pct), style={"minWidth": "80px"}),
-            html.Td(fmt_time(t.drawdown_before_1_5pct_time), style={"minWidth": "140px"}),
-            html.Td(fmt_dd(t.drawdown_before_2pct), style={"minWidth": "80px"}),
-            html.Td(fmt_time(t.drawdown_before_2pct_time), style={"minWidth": "140px"}),
-            html.Td(strategy_display, style={"minWidth": "120px"}),
-            html.Td(confidence_display, style={"minWidth": "80px"}),
-            html.Td(impulse_display, style={"minWidth": "80px"}),
-            html.Td(log_display, style={"minWidth": "200px"}),
-            html.Td(button_cell, style={"minWidth": "180px"})
-        ]))
-        
-        # Log progress every 100 rows
-        if row_count % 100 == 0:
-            elapsed = time.time() - t_row_start
-            print(f"[TRACE]   └─ Generated {row_count}/{len(visible_tasks)} rows ({elapsed:.2f}s)")
+    rows = [render_task_table_row(t) for t in visible_tasks]
+    row_count = len(rows)
     
     row_elapsed = time.time() - t_row_start
     print(f"[TRACE] ✓ Generated {row_count} rows in {row_elapsed:.2f}s ({row_elapsed/row_count*1000:.1f}ms per row)")
     timer.check(f"Step 4: Row Generation ({row_count} rows)")
     
-    # Build table HTML
+    # Build table HTML using extracted UI function
     t_table_start = time.time()
     table = html.Table([
-        html.Thead(html.Tr([
-            html.Th("ID", style={"minWidth": "80px"}),
-            html.Th("Status", style={"minWidth": "80px"}),
-            html.Th("Progress", style={"minWidth": "70px"}),
-            html.Th("Symbols", style={"minWidth": "100px"}),
-            html.Th("Mode", style={"minWidth": "70px"}),
-            html.Th("Direction", style={"minWidth": "80px"}),
-            html.Th("Signal Time", style={"minWidth": "120px"}),
-            html.Th("First Event", style={"minWidth": "120px"}),
-            html.Th("Pin?", style={"minWidth": "60px"}),
-            html.Th("Price Δ% (sgnl-lvl)", style={"minWidth": "80px"}),
-            html.Th("Reached", style={"minWidth": "70px"}),
-            html.Th("Reversed", style={"minWidth": "70px"}),
-            html.Th("Hit 1% (lvl-fwd.dir)", style={"minWidth": "50px"}),
-            html.Th("Hit 1.5% (lvl-fwd.dir)", style={"minWidth": "60px"}),
-            html.Th("Hit 2% (lvl-fwd.dir)", style={"minWidth": "50px"}),
-            html.Th("1st 1% Exp", style={"minWidth": "50px"}),
-            html.Th("Time 1% Exp", style={"minWidth": "140px"}),
-            html.Th("1st 1.5% Exp", style={"minWidth": "60px"}),
-            html.Th("Time 1.5% Exp", style={"minWidth": "140px"}),
-            html.Th("1st 2% Exp", style={"minWidth": "50px"}),
-            html.Th("Time 2% Exp", style={"minWidth": "140px"}),
-            html.Th("1st 1% Opp", style={"minWidth": "50px"}),
-            html.Th("Time 1% Opp", style={"minWidth": "140px"}),
-            html.Th("1st 1.5% Opp", style={"minWidth": "60px"}),
-            html.Th("Time 1.5% Opp", style={"minWidth": "140px"}),
-            html.Th("1st 2% Opp", style={"minWidth": "50px"}),
-            html.Th("Time 2% Opp", style={"minWidth": "140px"}),
-            html.Th("Max Adv %(lvl)", style={"minWidth": "100px"}),
-            html.Th("Max Adv T(lvl)", style={"minWidth": "140px"}),
-            html.Th("Max Exp %(lvl)", style={"minWidth": "100px"}),
-            html.Th("Max Exp T(lvl)", style={"minWidth": "140px"}),
-            html.Th("Max Adv %(sgnl)", style={"minWidth": "100px"}),
-            html.Th("Max Adv T(sgnl)", style={"minWidth": "140px"}),
-            html.Th("Max Exp %(sgnl)", style={"minWidth": "100px"}),
-            html.Th("Max Exp T(sgnl)", style={"minWidth": "140px"}),           
-            html.Th("Max Adv %(bef ret lvl)", style={"minWidth": "140px"}),
-            html.Th("Time (bef ret lvl)", style={"minWidth": "140px"}),
-            html.Th("Max Adv %(bef ret sgnl)", style={"minWidth": "140px"}),
-            html.Th("Time (bef ret sgnl)", style={"minWidth": "140px"}),
-            html.Th("DD% (Lvl)", style={"minWidth": "80px"}),
-            html.Th("DD Time (Lvl)", style={"minWidth": "140px"}),
-            html.Th("DD% (1%)", style={"minWidth": "80px"}),
-            html.Th("DD Time (1%)", style={"minWidth": "140px"}),
-            html.Th("DD% (1.5%)", style={"minWidth": "80px"}),
-            html.Th("DD Time (1.5%)", style={"minWidth": "140px"}),
-            html.Th("DD% (2%)", style={"minWidth": "80px"}),
-            html.Th("DD Time (2%)", style={"minWidth": "140px"}),
-            html.Th("Strategy", style={"minWidth": "120px"}),
-            html.Th("Confidence", style={"minWidth": "80px"}),
-            html.Th("Impulse #", style={"minWidth": "80px"}),
-            html.Th("Log", style={"minWidth": "200px"}),
-            html.Th("Actions", style={"minWidth": "180px"})
-        ]), style={'position': 'sticky', 'top': 0, 'backgroundColor': '#f0f0f0', 'zIndex': 10}),
+        render_task_table_header(),
         html.Tbody(rows)
     ], style={"width": "100%", "borderCollapse": "collapse"})
     print(f"[TRACE] ✓ Built table HTML in {time.time() - t_table_start:.2f}s")
@@ -4040,8 +4266,8 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
         stats_rows = [
             html.Tr([html.Td("✅ Task Completed (Total)"), html.Td(str(completed_count))]),
             html.Tr([html.Td("📦 Total Tasks"), html.Td(str(total_tasks))]),
-            html.Tr([html.Td("📉 Avg Max Adverse (All)"), html.Td(fmt_dd(avg_adv))]),
-            html.Tr([html.Td("📉 Avg Drawdown Lvl (All)"), html.Td(fmt_dd(avg_dd))])
+            html.Tr([html.Td("📉 Avg Max Adverse (All)"), html.Td(fmt_dd_ui(avg_adv))]),
+            html.Tr([html.Td("📉 Avg Drawdown Lvl (All)"), html.Td(fmt_dd_ui(avg_dd))])
         ]
         stats_table = html.Table([html.Tbody(stats_rows)], style={"border": "1px solid #ccc", "padding": "5px", "fontSize": "13px", "backgroundColor": "#f9f9f9"})
         
@@ -4067,8 +4293,8 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
         stats_rows = [
             html.Tr([html.Td("✅ Task Completed (Total)"), html.Td(str(completed_count))]),
             html.Tr([html.Td("📦 Total Tasks"), html.Td(str(total_tasks))]),
-            html.Tr([html.Td("📉 Avg Max Adverse (All)"), html.Td(fmt_dd(avg_adv))]),
-            html.Tr([html.Td("📉 Avg Drawdown Lvl (All)"), html.Td(fmt_dd(avg_dd))])
+            html.Tr([html.Td("📉 Avg Max Adverse (All)"), html.Td(fmt_dd_ui(avg_adv))]),
+            html.Tr([html.Td("📉 Avg Drawdown Lvl (All)"), html.Td(fmt_dd_ui(avg_dd))])
         ]
         stats_table = html.Table([html.Tbody(stats_rows)], style={"border": "1px solid #ccc", "padding": "5px", "fontSize": "13px", "backgroundColor": "#f9f9f9"})
 
@@ -4084,7 +4310,7 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
             return f"{stat_count} / {total} ({(stat_count/total)*100:.1f}%)"
 
         # ----- Max Adverse Distribution Stats (compact format) -----
-        def get_adverse_range(pct):
+        def get_adverse_range_ui(pct):
             if pct is None or (isinstance(pct, float) and pd.isna(pct)):
                 return None
             if 0 <= pct < 0.5: return "0-0.5%"
@@ -4104,7 +4330,7 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
         for t in tasks:
             adv = t.max_adverse_move_pct
             if t.reached_level and adv is not None and not (isinstance(adv, float) and pd.isna(adv)):
-                range_key = get_adverse_range(adv)
+                range_key = get_adverse_range_ui(adv)
                 if range_key:
                     adverse_counts[range_key] = adverse_counts.get(range_key, 0) + 1
 
@@ -4131,7 +4357,7 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
         for t in tasks:
             exp = t.max_expected_move_pct
             if t.reached_level and exp is not None and not (isinstance(exp, float) and pd.isna(exp)):
-                range_key = get_adverse_range(exp)
+                range_key = get_adverse_range_ui(exp)
                 if range_key:
                     exp_counts[range_key] = exp_counts.get(range_key, 0) + 1
                 if exp >= 0.5:
@@ -4151,13 +4377,13 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
         for t in tasks:
             adv_s = t.max_adverse_sgnl_pct
             if adv_s is not None and not (isinstance(adv_s, float) and pd.isna(adv_s)):
-                r = get_adverse_range(adv_s)
+                r = get_adverse_range_ui(adv_s)
                 if r: adv_sgnl_counts[r] = adv_sgnl_counts.get(r, 0) + 1
                 if adv_s >= 0.5: adv_sgnl_05 += 1
                 if adv_s >= 4.0: adv_sgnl_4 += 1
             exp_s = t.max_expected_sgnl_pct
             if exp_s is not None and not (isinstance(exp_s, float) and pd.isna(exp_s)):
-                r = get_adverse_range(exp_s)
+                r = get_adverse_range_ui(exp_s)
                 if r: exp_sgnl_counts[r] = exp_sgnl_counts.get(r, 0) + 1
                 if exp_s >= 0.5: exp_sgnl_05 += 1
                 if exp_s >= 4.0: exp_sgnl_4 += 1
@@ -4175,7 +4401,7 @@ def update_task_table_only(current_page, version, lock_state, analysis_trigger):
             dp = t.price_change_pct
             if dp is not None and not (isinstance(dp, float) and pd.isna(dp)):
                 val = abs(dp)
-                r = get_adverse_range(val)
+                r = get_adverse_range_ui(val)
                 if r:
                     delta_counts[r] += 1
                 if val >= 0.5: delta_05_plus_total += 1

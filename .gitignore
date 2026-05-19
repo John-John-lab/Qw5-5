@@ -1,42 +1,35 @@
-```
+```gitignore
 # Python
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
-.Python
-venv/
-.venv/
-.env
-.env.local
-.env.*
 
 # Logs and temp files
 *.log
 *.tmp
-*.swp
+
+# Environment
+.env
+.env.local
+*.env.*
 
 # Editors
 .vscode/
 .idea/
+*.swp
+*.swo
 
-# Coverage
-.coverage
-coverage/
-htmlcov/
+# Dependencies
+.venv/
+venv/
+node_modules/
 
 # Build artifacts
 dist/
 build/
-*.egg-info/
-
-# MyPy
-.mypy_cache/
-
-# PyTest
-.pytest_cache/
-
-# OS
-.DS_Store
-Thumbs.db
+target/
+*.o
+*.obj
+*.out
 ```
